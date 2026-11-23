@@ -11,7 +11,8 @@ worktree-local files.
 ```text
 <repository>/
 ├── .rwf/
-│   ├── tickets.csv
+│   ├── tickets/
+│   │   └── <id-range>.csv
 │   ├── to-umbrella/
 │   │   └── <issue-id>.md
 │   ├── repo/
@@ -33,6 +34,7 @@ worktree-local files.
 │           └── <id-range>/<issue>.jsonl
 └── RepoWorkflow
     ├── rwf
+    ├── tickets
     └── repo/
         └── GitHub/
             ├── ci
@@ -43,9 +45,12 @@ worktree-local files.
 UMBRELLA-<parent-key>             (orphan branch, one per merge destination)
 └── .rwf/
     ├── merge-authorise.csv
+    ├── cmd-clean/
+    │   └── <CMD-branch>
     └── ci/
         └── queue/
             ├── active/
+            ├── waiting/
             ├── queued/
             └── timed-out/
 
@@ -61,7 +66,7 @@ worktrees. A worker operating directly through the Git host does not require the
 
 | File | Purpose |
 | --- | --- |
-| `.rwf/tickets.csv` | One row per ticket with columns `issue,alias,title,dependencies,state,claimant,bump-ver`. See [Ticket claims](#ticket-claims), [Ticket state](#ticket-state), [Version bump](#version-bump), [Ticket synchronization](#ticket-synchronization) and [Breaking down a ticket](#breaking-down-a-ticket). |
+| `.rwf/tickets/<id-range>.csv` | Ticket records, one file per range of 1,000 ticket numbers, read and written only through `RepoWorkflow/tickets`. See [Ticket records](#ticket-records) for the layout. In this document, `tickets.csv` means these files collectively. |
 | `.rwf/to-umbrella/<issue-id>.md` | Pending breakdown of a ticket into child tickets. Exists only until all the child tickets have been created. See [Breaking down a ticket](#breaking-down-a-ticket). |
 | `.rwf/repo/*` | Repository adapter scripts and the repository owner. See [Repository adapter scripts](#repository-adapter-scripts). |
 | `.rwf/ci/tests-regression.json` | Catalogue of regression tests, including each ticket's RED/GREEN test. |
@@ -71,16 +76,23 @@ worktrees. A worker operating directly through the Git host does not require the
 | `.rwf/ci/rwf` | Arguments for the RWF command submitted to CI. Exists only on CMD branches. |
 | `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
-| `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. Absent or empty means zero. Timeout is not test failure. See [Integration Tests](#integration-tests). |
+| `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour; absent or empty means one hour. Timeout is not test failure. See [Integration Tests](#integration-tests). |
 | `.rwf/ci/test-results/<id-range>/<issue>.jsonl` | Append-only test results, one file per ticket, in ranges of 1,000 issue numbers. |
-| `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations and PRELIM merge queue for one merge destination. See [Umbrella branches](#umbrella-branches). |
+| `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination. See [Umbrella branches](#umbrella-branches). |
+| `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
 | `<worktree-git-dir>/rwf/last-paused.txt` | Line stack of arguments for `rwf resume <ticket-id> [<addendum>]`. Pause appends an entry after successfully checkpointing work. Argumentless resume uses the last entry and removes it only after successful resume. Explicit resume removes its matching entry while preserving the others. |
 
-Each test-result record includes `"source": "<ticket-id>[-<addendum>]"`, tester
+Each test-result record includes `"source": "<ticket-id>.<round>[-<addendum>]"`, tester
 identity and the information needed to determine which test, source and
-environment it applies to. Copying results preserves their source. Integration
-preserves existing records and appends new records from both sides through
-RWF's append-aware reconciliation, rather than ordinary text merging.
+environment it applies to. Copying results preserves their source.
+
+Test-result files are append-only, and divergent copies are merged by a Git
+merge driver rather than ordinary text merging. The result is the records
+both sides share (the common ancestor), then the records the remote side
+appended, then the local side's new records. The remote side's order is never
+changed, and records are never deduplicated by content: two separate runs can
+produce identical records, and both are kept. Like the `tickets.csv` driver,
+it must be registered in each clone (see [Merge drivers](#merge-drivers)).
 
 The current ticket is derived from the current RWF branch name (issue or
 PRELIM branch). There is no `current-ticket.txt` or separate persisted
@@ -88,11 +100,17 @@ current-ticket selection.
 
 ### Branch names
 
-An issue branch is named `issue-<ticket-id>[-<addendum>]--<title>`, where
+An issue branch is named `issue-<ticket-id>.<round>[-<addendum>]--<title>`, where
 `<title>` is the ticket's title made safe for a branch name: lowercase words
 joined by hyphens, with punctuation removed. The first `--` separates the
-stable key `issue-<ticket-id>[-<addendum>]` from the title. An addendum may not
+stable key `issue-<ticket-id>.<round>[-<addendum>]` from the title. An addendum may not
 contain `--`; the title may.
+
+`<round>` is the ticket's round, the `Q` of its version (see
+[Tests and Versioning](#tests-and-versioning)): `0` when the ticket is first
+started, incremented each time it is reopened. It is always present, so the
+first round of ticket 9 is `issue-9.0` and of placeholder `660.A` is
+`issue-660.A.0`.
 
 RWF identifies a branch only by its stable key; the title is there for people
 reading branch lists. When the ticket's title changes, the branch is renamed
@@ -100,34 +118,65 @@ to the new title: locally with `git branch -m`, and on the server through the
 Git host's branch-rename operation. Renaming changes no commit.
 
 Everything that refers to a branch uses its stable key, never the full name:
-identity commits, `PRELIM-issue-<ticket-id>.Q.R[-<addendum>]`,
-`UMBRELLA-<parent-key>` and `CMD-<cmd-number>-<source-key>` branches,
-`last-paused.txt` entries and queue entries. `main` is its own key.
+identity commits, `UMBRELLA-<parent-key>`, `CMD-<cmd-number>-<source-key>`, `PAUSE-<issue-key>`
+and `ABORT-<issue-key>` branches,
+`last-paused.txt` entries and queue entries. `main` is its own key. A PRELIM
+branch is named after the ticket's version instead (see [Done](#done)).
+
+### Claimant
+
+A claimant identifies who is doing a piece of work: the person, and the AI
+acting for that person if there is one. It is written:
+
+```text
+<claimant> = <user>[;<agent-name>;<chat-id>[;<session-id>]]
+```
+
+| Part | Meaning |
+| --- | --- |
+| `<user>` | The person under whom the work is done. Required. |
+| `<agent-name>` | The AI doing the work for that person, such as `Claude`, `Claude Code`, `Codex` or `ChatGPT`. |
+| `<chat-id>` | The AI conversation the work happens in. Given together with `<agent-name>`. |
+| `<session-id>` | The AI session, where the AI exposes one. Optional. |
+
+Without the AI parts, the claimant is the person alone. The parts are not
+separate columns or fields; the claimant is always handled as this one value,
+with normal CSV quoting where it is stored in a CSV file.
+
+Commands always take a claimant as this one value. A command acting for
+whoever runs it takes:
+
+```text
+[--claimant <claimant>]
+```
+
+Without it, the claimant is the user alone, from `git config --get user.name`
+in the target repository; if there is no non-blank user, the command fails
+before changing anything. An AI, and a worker operating only through the Git
+host, supplies `--claimant` explicitly. The claimant is always the person and
+AI doing the work, never the CI runner that executes a remote request.
+
+The value contains `;`, which shells treat as a command separator, so it must
+be quoted, for example `--claimant "Adrian Hawryluk;Claude;c1;s1"`.
+
+Where a command names someone else, it takes the same value, for example
+`--tester <claimant>`, `rwf init repo --owner <claimant>` and
+`.rwf/repo/contact <claimant>`.
+
+Claimants are recorded in the ticket's `claim-history` column (see
+[Ticket records](#ticket-records)), in `merge-authorise.csv`, in
+`.rwf/repo/owner.txt`, and with each test result. Comparisons, such as whether
+`resume` is run by the same claimant, compare the whole value.
 
 ### Ticket claims
 
 ```text
-rwf start <ticket-id> [<addendum>] [--user <user>] [--agent <agent-name> <chat-id> [<session-id>]]
+rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
 ```
 
-Start records the invoking user and any supplied AI identity in the `claimant`
-column of the ticket's row. The field has the form
-`<user>[;<agent-name>;<chat-id>[;<session-id>]]`. Agent name and chat ID are
-supplied together; session ID is optional. Without AI arguments, the identity
-is the user alone. Use normal CSV quoting when required by the field contents.
-A blank `claimant` means the ticket is unclaimed.
-
-This complete field is the claimant identity, also called the worker ID. It
-identifies both the user and the AI acting for that user; agent/chat/session
-values are not separate claim columns.
-
-Use `--user <user>` when supplied; otherwise resolve the user with
-`git config --get user.name` in the target repository. If no nonblank user is
-available, `start` errors before creating the branch or changing the claim.
-Host-only callers supply `--user` and any `--agent` arguments through `start`;
-RWF writes the claimant identity into `.rwf/tickets.csv`. The identity is that
-of the implementing user and agent, rather than the CI runner executing the
-request.
+`start` claims the ticket for the [claimant](#claimant) running it, recording
+the claimant and the time the work started in the ticket's `claim-history`
+column (see [Ticket records](#ticket-records)).
 
 The normal prescribed issue branch is the claim boundary. A worker checks the
 claim, records this identity in that branch's `tickets.csv`,
@@ -135,8 +184,15 @@ and publishes the branch using atomic create-if-absent semantics. Competing
 creation of the same branch must not overwrite the winner. Updates to an
 existing claim use its expected previous branch tip. `start` fails if the
 branch already exists; an existing branch is re-entered with `resume`, and
-another worker's claim is taken over only with `resume --reclaim` (see
-[Pausing a Ticket](#pausing-a-ticket)).
+another worker's claim is taken over only with `reclaim` (see
+[Ticket commands](#ticket-commands)).
+
+`start --reopen` starts a new round of a completed ticket. It fails if the
+ticket has never been started or is not `completed`. It increments the
+ticket's round with `version reopen` and creates the new round's issue branch
+from the ticket's parent, or, if the parent has been retired, from its nearest
+ancestor that is still open. Tickets that depend on the reopened ticket are
+left alone.
 
 `start` never contacts the ticket server; it works from the local
 `tickets.csv`, so it works offline. To start from fresh server data, run
@@ -152,7 +208,7 @@ ordinary parallel claim or an automatic workaround for an existing claim.
 The superseded implementation must stop progressing and must not reach `done`;
 `merge-authorise.csv` prevents it from merging (see
 [Umbrella branches](#umbrella-branches)). The optional addendum precedes the
-options; AI identity arguments follow `--agent`.
+options.
 
 ### Parent identity
 
@@ -181,15 +237,23 @@ Dependencies between tickets in the same umbrella only control the order in
 which they become eligible to start; they never make one ticket the parent of
 another.
 
+Dependencies also decide where umbrellas sit. A ticket's code only reaches
+another branch by merging into it, so if a ticket in umbrella `B` depends on a
+ticket in umbrella `A`, `A` must merge into `B`: `A` must be a descendant of
+`B`. A dependency on a ticket outside the dependant's enclosing umbrella's
+subtree can never be satisfied there, and validation reports it so the umbrellas
+can be rearranged or the dependency lifted to the level where they meet.
+
 ### Version bump
 
 The `bump-ver` column holds `patch`, `minor` or `major`: how the stable version
 is incremented when the ticket merges into `main`. It is only relevant to
 tickets whose parent is `main`; a child merging into an umbrella never merges
-into `main` itself, so its `bump-ver` is ignored and may be blank. On the
-ticket server it is recorded as a label (for example `bump-ver:minor`). The
-server is authoritative: `from-tickets` always pulls it, and `to-tickets` never
-pushes it.
+into `main` itself, so its `bump-ver` is ignored and may be blank. On the ticket
+server it is recorded as a label (for example `bump-ver:minor`). The server is
+authoritative: `from-tickets` pulls it, and `to-tickets` never pushes it. As
+with any field, a change to a claimed ticket is only accepted with the
+claimant's `--override` (see [Ticket records](#ticket-records)).
 
 For a ticket whose parent is `main`, a blank `bump-ver` is an error. `start`
 warns loudly about it. `done` stops with an error before doing anything else,
@@ -203,9 +267,9 @@ The `state` column holds one of four values:
 | State | Meaning |
 | --- | --- |
 | `not_started` | No work has started. |
-| `active` | Set by `start` and `resume`; work is underway. |
+| `active` | Set by `start`, by `start --reopen` of a `completed` ticket, and by `resume` or `reclaim` after an abort; work is underway. A pause leaves it `active`. |
 | `completed` | Set by `done` when the ticket merges. Only `completed` satisfies a dependency. |
-| `aborted` | Set by `abort`. The branch still exists but work has stopped. |
+| `aborted` | Set by `abort`. The branch still exists but work has stopped and the claim is released. |
 
 Progress Graph status is derived from the stored state and the states of the
 ticket's dependencies, and is never stored:
@@ -232,20 +296,229 @@ represented depends on the tracker; for example, on GitHub:
 ### Ticket commands
 
 ```text
-rwf abort
-rwf reopen <ticket-id>
+rwf start   <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
+rwf pause   [<store>] [--do-it-anyway] [--push]
+rwf resume  [<ticket-id> [<addendum>]] [--claimant <claimant>] [--push]
+rwf reclaim <ticket-id> [<addendum>] [--claimant <claimant>] [--push]
+rwf abort   [<store>] [--do-it-anyway] [--push]
+rwf done    …
+rwf claimant
 ```
 
-`abort` stops work on the current ticket without completing it and without
-discarding its branch, history or test evidence; its state becomes `aborted`.
-`reopen` returns a completed ticket to `active`; `done` refuses an already
-completed ticket until it is reopened.
+where `<store>` selects the work `pause` and `abort` store (see
+[Pausing a Ticket](#pausing-a-ticket)):
+
+```text
+[--staged] [--modified] [--untracked [<file>...]] [--all] [-u|--include-untracked] [-a]
+```
+
+`<claimant>` is defined under [Claimant](#claimant). When optional arguments
+are omitted:
+
+| Omitted | Commands | Meaning |
+| --- | --- | --- |
+| `<addendum>` | `start`, `resume`, `reclaim` | The normal issue branch, with no addendum. |
+| `--claimant` | `start`, `resume`, `reclaim` | The user alone, from `git config --get user.name` (see [Claimant](#claimant)). |
+| `<store>` | `pause`, `abort` | `--staged --modified`: staged and unstaged changes to tracked files, as plain `git stash` stores. |
+| `<ticket-id>` | `resume` | The last entry in `<worktree-git-dir>/rwf/last-paused.txt`. Only a local `pause` adds entries, so after an `abort`, or when run with `--remote`, `<ticket-id>` is required. |
+
+`pause` and `abort` act on the ticket of the current branch. `reclaim` always
+needs `<ticket-id>`, since the ticket is usually someone else's.
+
+`claimant` shows the current claimant of the current branch's ticket: the
+first triple's claimant in its `claim-history`, or `none` if the ticket has
+never been claimed or its newest triple was stopped by `abort`. It changes
+nothing.
+
+| Command | Requires | Effect |
+| --- | --- | --- |
+| `start` | `not_started`, never claimed | New triple; state `active`. |
+| `start --reopen` | `completed` | New round; new triple; state `active`. |
+| `pause` | Work in progress | Selected work stored on `PAUSE-<issue-key>`; triple stopped by `pause`; state stays `active`. |
+| `resume` | Stopped by a pause or abort, and the identity matches the last claimant | New triple; state `active`. |
+| `reclaim` | Stopped by a pause or abort, and the identity differs from the last claimant | New triple for the new claimant; state `active`. |
+| `abort` | Work in progress | Selected work stored on `ABORT-<issue-key>`; triple stopped by `abort`; state `aborted`; claim released. |
+| `done` | See [Done](#done) | Triple stopped by `done` with the merged version; state `completed`. |
+
+`resume` with a different identity fails with instructions to use
+`rwf reclaim`, and `reclaim` with the same identity fails with instructions to
+use `rwf resume`.
+
+`pause` and `abort` store the selected work on a separate branch,
+`PAUSE-<issue-key>` or `ABORT-<issue-key>`, and never move the issue branch
+(see [Pausing a Ticket](#pausing-a-ticket)). `resume` and `reclaim` tell
+whether the work was paused or aborted from which of these branches exists.
+That branch is canonical, because it holds what is needed to restore the work.
+The triples in `tickets.csv` are history; if the newest triple's stop
+disagrees with the branch, RWF warns and uses the branch.
+
+A completed ticket cannot be resumed or reclaimed: its branch has merged and
+its PRELIM and possibly its umbrella have been retired. Further work on it
+starts a new round with `start --reopen` (see [Ticket claims](#ticket-claims)).
+`done` on a completed ticket is an error.
+
+### Ticket records
+
+#### Layout
+
+Ticket records are stored in `.rwf/tickets/<id-range>.csv`, one file per range
+of 1,000 ticket numbers (`0-999.csv`, `1000-1999.csv`, …). A placeholder such
+as `660.A` is stored in its ticket number's file. Each file is a CSV file with
+a header row and these columns, in this order:
+
+| Column | Contents |
+| --- | --- |
+| `issue` | The ticket ID: a ticket number, or a placeholder such as `660.A` (see [Placeholders](#placeholders)). |
+| `alias` | The placeholder the ticket was started under before it received its ticket number; otherwise blank. |
+| `title` | The ticket's title. The ticket server is authoritative. |
+| `dependencies` | The IDs of the ticket's direct dependencies, sorted and separated by `;`. Blank means none. |
+| `state` | `not_started`, `active`, `completed` or `aborted` (see [Ticket state](#ticket-state)). |
+| `claim-history` | The ticket's work history, described below. Blank means the ticket has never been claimed. |
+| `bump-ver` | `patch`, `minor`, `major`, or blank (see [Version bump](#version-bump)). |
+| `revision` | A counter starting at 0, incremented whenever an accepted change alters the record. Hidden from `tickets list`. |
+
+Fields use normal CSV quoting when their contents require it.
+
+The `claim-history` column is a sequence of triples, newest first, each field
+ending in `|`:
+
+```text
+<claimant>|<start-kind>~<time>|[<stop-kind>~<time>~v<version>[+staged][+tracked][+untracked]]|<older triple>…
+```
+
+- `<claimant>` is the [claimant](#claimant) who did that work.
+- `<start-kind>` is `start`, `resume`, `reclaim` or `reopen`; `<stop-kind>`
+  is `done`, `pause` or `abort`. Times are UTC ISO 8601.
+- The stop field is empty while the work is ongoing.
+- `v<version>` is the ticket's last version when the work stopped.
+- `+staged`, `+tracked` and `+untracked` say what the `PAUSE-` or `ABORT-`
+  branch stored: staged changes, unstaged changes to tracked files, and
+  untracked (including ignored) files respectively. A branch with nothing
+  stored has none of them.
+
+The current claimant is the first triple's claimant, unless that triple was
+stopped by `abort`, which releases the claim.
+
+#### Interface
+
+RWF commands never read or write the ticket files directly. They go through
+`RepoWorkflow/tickets`, which owns the file format, validation, ownership
+checks, state transitions and revisions, so the storage can change later
+without changing its callers:
+
+```text
+tickets add (<id> <alias> <title> <dependencies> <bump-ver>)...
+tickets start (start|resume|reclaim|reopen) <claimant>
+tickets stop (done|pause|abort) <version> [--staged] [--tracked] [--untracked]
+tickets list [<id>...]
+tickets update (<id> <alias> <title> <dependencies> <bump-ver>)... [--override]
+```
+
+- `add` creates records with state `not_started`, an empty claimant and
+  revision 0. The whole batch is validated first (duplicate IDs, unknown
+  dependencies, cycles); if any record is invalid, none are added.
+- `start` adds a new triple to the current branch's ticket, with the current
+  UTC time, enforcing the same rules as the `rwf` command of that name (see
+  [Ticket commands](#ticket-commands)). `<claimant>` is defined under
+  [Claimant](#claimant). It fails if the newest triple
+  is still open or `<claimant>` is empty.
+- `stop` fills in the newest triple's stop field and sets the state:
+  `completed` for `done`, `aborted` for `abort`, unchanged for `pause`. It
+  fails if there is no open triple. It is run from the ticket's or its
+  umbrella owner's branch, and only records the transition; when it is
+  appropriate to call is decided by the workflow.
+- `list` shows `<id>,<alias>,<title>,<dependencies>,<state>,<claim-history>,<bump-ver>`
+  for the given tickets, or for every ticket. The revision is not shown.
+- `update` changes metadata for one or more tickets, atomically. It does not
+  change state or claimant. A change to a claimed ticket is rejected unless
+  `--override` is given from the claimant's branch.
+
+Writing identical data does not increment a record's revision. Ownership
+checks compare the current claimant, the first triple's `<claimant>`, and
+treat a ticket whose
+newest triple was stopped by `abort` as unclaimed. These are cooperative
+checks to prevent mistakes, not security.
+
+RWF commands map onto these operations: `rwf start`, `resume` and `reclaim`
+use `tickets start`; `pause`, `abort` and `done` use `tickets stop`;
+`umbrella make` uses `add`; `from-tickets` uses `update`.
+
+#### Ordering and merging
+
+Rows are kept sorted by ticket ID, comparing the dot-separated parts in turn:
+the first part (the ticket number) numerically, and each later part (a
+placeholder) by length and then alphabetically. For example: `659`, `660`,
+`660.A`, `660.B`, `660.B.A`, `660.AA`, `661`. Each breakdown therefore sits
+directly under its ticket.
+
+The records are split into files of 1,000 ticket numbers so that each change
+rewrites only a small file in Git history, and so that
+operations on part of the graph, such as one ticket's dependency closure, an
+umbrella's breakdown or the dependencies of `waiting/` entries, read only the
+files holding the IDs involved.
+
+Divergent copies of `tickets.csv`, for example from two clones, are reconciled
+by a Git merge driver (see [Merge drivers](#merge-drivers)), row by row rather
+than line by line. A row added on either side is placed by its ID. It compares
+base, ours and theirs record by record:
+
+| Situation | Result |
+| --- | --- |
+| Different tickets changed | Both changes kept |
+| Same ticket, identical contents | Accepted, revision unchanged |
+| Same ticket, same claimant, different revisions | Higher revision wins |
+| Same ticket, same claimant, same revision, different contents | Error |
+| Same ticket, two different claimants | Error: ownership conflict |
+
+A claim made offline is provisional. When the worker reconnects, the claim must
+be established against the shared record; if another claimant already holds
+the ticket, the offline work cannot be integrated as that ticket's work.
+
+### Merge drivers
+
+The ticket files and the test-result files are merged by RWF's own Git merge
+drivers. `rwf init` writes the committed `.gitattributes` entries naming them:
+
+```text
+/.rwf/tickets/*.csv                  merge=rwf-tickets
+/.rwf/ci/test-results/**/*.jsonl     merge=rwf-test-results
+```
+
+Git takes the command behind a driver name only from local configuration,
+never from the repository, because a merge driver is an arbitrary command. So
+each clone's `.git/config` needs:
+
+```ini
+[merge "rwf-tickets"]
+	name = RWF ticket records (per-ticket merge)
+	driver = RepoWorkflow/rwf merge-driver tickets %O %A %B %P
+[merge "rwf-test-results"]
+	name = RWF test results (append-only merge)
+	driver = RepoWorkflow/rwf merge-driver test-results %O %A %B %P
+```
+
+Git runs the driver from the top of the working tree, wherever the merge was
+started, so the relative command resolves to the clone's own pinned
+RepoWorkflow. `%O`, `%A` and `%B` are temporary files holding the common
+ancestor's, our and their versions; the driver writes the merged result into
+`%A`. `%P` is the file's path in the repository, used in messages. The driver
+exits 0 on success and non-zero on a conflict. `rwf merge-driver` is an
+internal command, not shown in help or completion.
+
+Without the configuration, Git silently falls back to an ordinary text merge.
+So `rwf init bash` registers the drivers, and before any RWF operation that can
+merge (a pull, building a PRELIM, the remote wrapper's push retry), RWF checks
+both entries. If either is missing or differs from what it should be, RWF
+removes only its own `merge.rwf-tickets` and `merge.rwf-test-results` sections
+and adds the correct ones, leaving the rest of the configuration untouched. The
+remote-command wrapper does the same on each CI VM before running a command. A
+plain `git pull` in a clone where RWF has never run is not protected.
 
 ### Ticket synchronization
 
 ```text
 rwf issue [<ISSUE>...] to-tickets (compare|replace (all|dependencies|descendants)...) [ticket-dependencies]
-rwf issue [<ISSUE>...] from-tickets (compare|replace) [ticket-dependencies]
+rwf issue [<ISSUE>...] from-tickets (compare|replace) [ticket-dependencies] [--override]
 ```
 
 `to-tickets` pushes `tickets.csv` to the ticket server and `from-tickets`
@@ -259,8 +532,10 @@ nothing; `replace` applies them.
   `replace descendants` limit it to dependency links or to creating
   descendants. It never pushes titles or `bump-ver`; the server is
   authoritative for both.
-- `from-tickets` pulls titles, dependencies, `bump-ver` and state. A title
-  change renames the ticket's branches (see [Branch names](#branch-names)).
+- `from-tickets` pulls titles, dependencies, `bump-ver` and state, through
+  `tickets update`. A change to a claimed ticket is reported and rejected
+  unless `--override` is given from the claimant's branch. A title change
+  renames the ticket's branches (see [Branch names](#branch-names)).
 
 `<ISSUE>...` is one or more real ticket IDs; placeholders are not accepted.
 Without `<ISSUE>`, the nearest ticket at or above the current one that has a
@@ -270,40 +545,27 @@ includes every ticket the named tickets depend on, through every level, for
 example the whole breakdown under an umbrella.
 
 When `to-tickets` pushes the `active` state, it assigns the ticket to the
-account running the push, and posts a claim comment whenever the claimant has
-changed since the last one:
+account running the push. It also posts one comment for every start and stop
+recorded in the `claim-history` triples that is not already on the ticket, as
+separate comments in ascending time order, never posting a duplicate:
 
 ```text
-RWF-CLAIM
+RWF-START                             RWF-STOP
 
-Issue: #<ticket-id>
-Claimant: <worker-id>
-Started: <timestamp>
-Branch: <branch-key>
-Parent: <parent-branch-key>
-Action: CLAIM|RECLAIM
+Issue: #<ticket-id>                   Issue: #<ticket-id>
+Claimant: <claimant>                  Claimant: <claimant>
+Action: START|RESUME|RECLAIM|REOPEN   Action: DONE|PAUSE|ABORT
+Time: <UTC time>                      Time: <UTC time>
+Branch: <branch-key>                  Branch: <branch-key>
+Parent: <parent-branch-key>           Parent: <parent-branch-key>
+                                      Version: v<version>[+staged][+tracked][+untracked]
+                                      Merge: <merge-commit-sha>   (DONE only)
 ```
 
-When it pushes the `completed` state, it closes the ticket and posts:
-
-```text
-RWF-DONE
-
-Issue: #<ticket-id>
-Claimant: <worker-id>
-Started: <timestamp>
-Done: <timestamp>
-Branch: <branch-key>
-Parent: <parent-branch-key>
-Merge: <merge-commit-sha>
-Version: v<version>
-```
-
-The timestamps come from Git, not from the time of the push, because `start`
-and `done` can run offline. `Started` is the date of the branch's identity
-commit, or for a `RECLAIM`, of the commit that changed the claimant in
-`tickets.csv`. `Done` is the date of the commit that recorded the ticket as
-`completed`.
+The times come from the triples, which record when each start and stop
+happened, so comments posted later, after offline work, still show the right
+times. When `to-tickets` pushes the `completed` state, it also closes the
+ticket.
 
 `start` and local `done` never contact the ticket server. `done --remote`
 runs in CI with server access, so it synchronizes the ticket as part of
@@ -327,9 +589,9 @@ repository/provider-specific work:
 | --- | --- |
 | `.rwf/repo/ci` | CI execution, runner/environment setup, result/artifact transport and CI run status. See [PUBLIC_WORKFLOW.md](PUBLIC_WORKFLOW.md#repo-ci). |
 | `.rwf/repo/tracker` | All ticket-server operations: read, list, create, update and comment on tickets, and synchronize titles, dependencies, `bump-ver` labels and state with `tickets.csv`. Nothing more. The GitHub implementation's limits are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md). |
-| `.rwf/repo/version` | Read and change the repository version through its defined API. Own the version storage details. See [REPO_VERSION_ADAPTER.md](REPO_VERSION_ADAPTER.md). |
-| `.rwf/repo/contact` | `contact <worker-id>` delivers the message read from stdin to that worker, by email or another contact mechanism. `<worker-id>` is `<user>[;<agent-name>;<chat-id>[;<session-id>]]`. Recipient resolution and delivery belong here. |
-| `.rwf/repo/owner.txt` | Not a script: contains the worker ID of the repository owner, who is contacted for merges into `main`. |
+| `.rwf/repo/version` | Read and change the repository version through its defined API, and own the version storage details. `version current` reports the current version; `version next-parent [<bump-ver>]` sets the version to the merge destination's version incremented once: by `<bump-ver>` when merging into `main`, otherwise R+1, S=0. `version reopen` starts the ticket's next round: Q+1, R=0, S=0. See [REPO_VERSION_ADAPTER.md](REPO_VERSION_ADAPTER.md). |
+| `.rwf/repo/contact` | `contact <claimant>` delivers the message read from stdin to that claimant, by email or another contact mechanism. `<claimant>` is defined under [Claimant](#claimant). Recipient resolution and delivery belong here. |
+| `.rwf/repo/owner.txt` | Not a script: contains the claimant identity of the repository owner, who is contacted for merges into `main`. |
 
 Branch updates need no adapter: a push of a merge result to the parent is
 rejected by Git unless it fast-forwards the parent's current tip.
@@ -339,13 +601,16 @@ RepoWorkflow ships example adapters for each supported host under
 installed with:
 
 ```text
-rwf init repo <host> [--change]
+rwf init repo [<host>] [--owner <claimant>] [--change]
 ```
 
 where `<host>` is a directory under `RepoWorkflow/repo/`. It copies that
-host's adapters into `.rwf/repo/`. `--change` switches an initialized
-repository to another host by copying the new host's adapters over the
-existing ones.
+host's adapters into `.rwf/repo/`, and `--owner` writes the repository owner's
+claimant identity to `.rwf/repo/owner.txt`. On first initialization both are required.
+`--owner` alone updates the owner without touching the adapters. Giving a
+host when adapters are already installed fails loudly with instructions to
+add `--change`, which switches to the new host by copying its adapters over
+the existing ones.
 
 References to email below mean notification through `.rwf/repo/contact`.
 Repository initialization follows:
@@ -380,39 +645,39 @@ The `RWF` in the prompt shows that the bash hooks are active.
 
 ```
 <user> <system> <repo-dir> RWF (<git-branch>)
-$ rwf start <ticket-id> [<addendum>] [--user <user>] [--agent <agent-name> <chat-id> [<session-id>]]
+$ rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ # branch made from <git-branch>, starting with its identity commit
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ # agent creates the RED test (optional) and adds
   # `issue-<ticket>-<regression-test-name>` to the regression catalogue and/or
   # `issue-<ticket>-[manual--]<integration-test-name>` to the integration catalogue and/or
   # `issue-<ticket>-[temp--]<test-name>` to the temporary catalogue.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test RED # must fail
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ # agent implements task
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test GREEN # must succeed, if not go back to "agent implements task"
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test regression [particular-test-ids...] # optional.  If not done, will be done on DONE.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [particular-test-ids...] # optional.  If not done, will be done on DONE.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ git push
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf done --remote
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf parent
 
 <user> <system> <repo-dir> RWF (<git-branch>)
@@ -425,48 +690,75 @@ complaint.
 
 ## Done
 
-`done` performs these steps in order:
+```text
+rwf done [--stop-on-fail] [--remote [--poll [<seconds> ...]]]
+```
+
+A parent is merged into **either** locally **or** through the server queue,
+never both. Agents working on separate machines merge through the server.
+
+Both forms first run these checks:
 
 1. If the parent is `main`, fail loudly if the ticket's `bump-ver` is blank.
-2. Check the ticket's state in `.rwf/tickets.csv` at destination parent tip A.
+2. Check the ticket's state in `tickets.csv` at destination parent tip A.
    If the ticket is already completed, report an error and stop.
 3. Check that the ticket's claimant is authorised to merge into the parent by
    the parent's `merge-authorise.csv` (see [Umbrella branches](#umbrella-branches)).
    If not, fail with an error and contact the parent branch's claimant, or the
    repository owner when the parent is `main`. Nothing is queued or held. Once
    `merge-authorise.csv` is updated, running `done` again is accepted.
-4. Create the PRELIM branch at the tip of the parent and prepare its version
-   (see [Tests and Versioning](#tests-and-versioning)).
-5. Run any outstanding required tests, all automatic tests before any manual
-   test. This includes the ticket's temporary tests if they have not already
-   passed. Temporary tests and their catalogue entries are left in place so
-   they can easily be run again.
-6. After required testing passes, record the ticket as completed in
-   `.rwf/tickets.csv` and commit that update.
-7. Merge into the parent.
-8. Create the success version tag on the integrated commit containing the
-   completed-ticket record and test evidence.
+4. Check that the ticket's dependencies are `completed` in the parent's
+   `tickets.csv`.
 
-The order is: test, commit completion, merge, then tag.
+**Local `done`** merges directly, bypassing the queue. It refuses if any
+dependency is incomplete, and it refuses if the parent's `UMBRELLA` branch has
+anything in `waiting/`, `queued/`, `active/` or `timed-out/`, because that
+parent is being merged on the server. Otherwise it runs step 4 of the
+[`kickstart` procedure](#kickstart) on its own ticket, as a local run.
 
-The PRELIM branch is named `PRELIM-issue-<ticket-id>.Q.R[-<addendum>]`.
-For each ticket, only the latest PRELIM version is ever considered for
-testing and merging. Older PRELIM versions are ignored, even when the latest
-fails; RWF never falls back to an older one.
+**`done --remote`** submits the ticket to the parent's queue. If any
+dependency is incomplete, the client adds a `waiting/` entry itself, without
+starting CI. Otherwise CI adds the PRELIM to `queued/`, unless it is already
+present, and runs `rwf umbrella kickstart <parent-key>`.
+
+`--stop-on-fail` is forwarded to testing and recorded in the queue entry (see
+[PRELIM queue](#prelim-queue)).
+
+The PRELIM branch is named `PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`,
+after the ticket's own version, for example `PRELIM-issue-9.0.4.1`. The parent
+it was built on is its merge parent in Git. For each ticket, only the latest PRELIM is
+ever considered for testing and merging. Older PRELIMs are ignored, even when
+the latest fails; RWF never falls back to an older one.
+
+The test results decide the outcome and its tag, by the highest-precedence
+result present:
+
+| Results present | Tag | Outcome |
+| --- | --- | --- |
+| any `incomplete` | none | author contacted, removed from `active/` |
+| any `failed` | `v<version>-CI-FAIL` | author contacted, removed from `active/` |
+| any `skip-as-failed`, no `failed` | `v<version>-CI-SKIP-FAIL` | author contacted, removed from `active/` |
+| any `skip-as-succeeded`, no failures | `v<version>-CI-SKIP` | merged; tagged after the merge |
+| only `succeeded` | `v<version>` | merged; tagged after the merge |
+
+`CI-FAIL` and `CI-SKIP-FAIL` are created when testing ends and block the
+merge. A local run reports the failure and stops instead of contacting anyone.
 
 Update the parent only if it still points to A. Locally, Git
 provides this atomic check and update through `git update-ref
-refs/heads/<parent> <C> <A>`; remotely, the push of the merge result is
-rejected unless it fast-forwards A. If another integration advances the
-parent, recheck the destination ticket state, reconstruct against its new tip
-and rerun the invalidated tests before retrying.
+refs/heads/<parent> <C> <A>`. On the server, the parent and its `UMBRELLA`
+branch are published together in one `git push --atomic`, each with
+`--force-with-lease` on the tip it was built from: either both advance or
+neither does. If another integration advances the parent, recheck the
+destination ticket state, reconstruct against its new tip and rerun the
+invalidated tests before retrying.
 Never merge first and roll back afterward. Local completion must also respect
 any worktree using the parent: a ref update alone does not update that
 worktree's index or files.
 
 If moving to the tip of the parent fails, the agent is signalled by email, so
 that they can pull the repo, fix the merge on the latest
-`PRELIM-issue-<ticket-id>.Q.R[-<addendum>]`, optionally test it, push
+`PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, optionally test it, push
 it and then run `rwf done --remote` to have the remaining tests executed.
 
 Test results are only used for validation when the tester is trusted. For now,
@@ -476,7 +768,7 @@ If remaining tests done on server show failure, the agent will be contacted by
 email, or the agent can look at the test results using `rwf test results
 issue-<ticket-id> [--remote [--poll [<seconds> ...]]]`.  Without `--remote` it
 reports the local test results.  On test failure, just like merge failure, agent
-will edit the latest `PRELIM-issue-<ticket-id>.Q.R[-<addendum>]`, push it
+will edit the latest `PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
 and then submit `rwf done --remote`.
 
 `rwf fix <ticket-id> [<addendum>]` makes it easy to come back to the latest
@@ -489,19 +781,19 @@ $ git pull
 <user> <system> <repo-dir> RWF (<git-branch>)
 $ rwf fix <ticket-id> [<addendum>]
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.Q.R[-<addendum>])
-$ # Q.R are the latest ones.
+<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+$ # <Q>.<R>.<S> are the latest ones.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.Q.R[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ rwf test results  # optionally look at the test results locally.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.Q.R[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ # do fixes.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.Q.R[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ git push
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.Q.R[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ rwf done --remote
 ```
 
@@ -512,7 +804,10 @@ instead of `git push` followed by `rwf done --remote`.
 
 After successful integration, retire the processed PRELIM branch, delete the
 CMD branches whose source is the ticket's issue or PRELIM branches, and retain
-test evidence in repository history. `done --remote` then synchronizes the
+test evidence in repository history. The CMD branch running the current
+`done --remote` is kept so `rwf remote-status` can still read its result; its
+name is recorded in the parent's `UMBRELLA` branch under `.rwf/cmd-clean/`
+(see [CMD branch cleanup](#cmd-branch-cleanup)). `done --remote` then synchronizes the
 completed ticket with the ticket server. Local `done` does not contact the
 ticket server; the completion is pushed by the next `to-tickets` (see
 [Ticket synchronization](#ticket-synchronization)). Report any unfinished tag
@@ -521,16 +816,17 @@ not merge the ticket again.
 
 ### Remote done
 
-`rwf done --remote` is the only remote command whose execution differs from
-its local form. It performs the same checks as local `done`, then wraps local
-`done` with the PRELIM queue and MIT deferral and timeout handling described
-under [Umbrella branches](#umbrella-branches) and
-[Integration Tests](#integration-tests).
+Remote commands are the local commands wrapped (see
+[Remote Commands](#remote-commands)). `rwf done --remote` is the exception
+whose behaviour differs: it goes through the parent's queue rather than
+merging directly, and it notifies through `.rwf/repo/contact`.
 
-When manual tests are needed, the manual tester is contacted. The tester pulls
-the PRELIM branch, runs the manual tests, reports `rwf test succeeded` or
-`rwf test failed` for each, pushes the results and submits `rwf done --remote`.
-This is the only reason a further `rwf done --remote` is needed.
+When manual tests are needed, `kickstart` contacts the tester and sets up the
+timeout. The tester pulls the PRELIM branch and runs the manual tests with
+`rwf test integration --manual [--tester <claimant>] [--machine <info>]`,
+reports `rwf test succeeded` or `rwf test failed` for each, pushes the results
+and submits `rwf done --remote`, which runs `kickstart` again. This is the only
+reason a further `rwf done --remote` is needed.
 
 ## Umbrella branches
 
@@ -545,8 +841,9 @@ of that branch is the only record that the ticket is an umbrella. `rwf init`
 creates `UMBRELLA-main`. Both use atomic create-if-absent.
 
 When the umbrella ticket itself completes, its `done` errors if anything
-remains in its queue, and otherwise deletes its UMBRELLA branch.
-`UMBRELLA-main` is never deleted.
+remains in its queue. Otherwise it deletes the CMD branches listed in its
+`.rwf/cmd-clean/` and then its UMBRELLA branch. `UMBRELLA-main` is never
+deleted.
 
 An UMBRELLA branch whose name contains a placeholder is renamed when the
 placeholder is replaced by a ticket ID, along with the ticket's own branches,
@@ -555,39 +852,131 @@ in the same way as for a title change (see [Branch names](#branch-names)).
 ### Merge authorisation
 
 `.rwf/merge-authorise.csv` on the UMBRELLA branch lists which tickets may
-merge into that parent, with columns `ticket-id,addendum,claimant`. `addendum`
-and `claimant` may be blank. A blank `claimant` authorises whoever is the
-ticket's claimant in `tickets.csv`; a non-blank one authorises only that
-claimant identity. `done` checks the ticket's claimant in `tickets.csv`, not
-the identity of whoever invokes `done`, so a tester submitting `done --remote`
-after recording manual results is accepted.
+merge into that parent. It is a CSV file with a header row and these columns,
+in this order:
+
+| Column | Contents |
+| --- | --- |
+| `ticket-id` | The ticket ID: a ticket number, or a placeholder such as `660.A` (see [Placeholders](#placeholders)). Required. |
+| `alias` | The placeholder the row was created with, once `ticket-id` has been replaced by the ticket number; otherwise blank. |
+| `addendum` | The addendum of the implementation authorised. Blank means the normal implementation, without an addendum. |
+| `claimant` | The [claimant](#claimant) authorised. Blank means whoever is the ticket's current claimant. |
+
+Fields use normal CSV quoting when their contents require it. Each row
+authorises one combination; a ticket may have several rows, for example one
+per authorised claimant or addendum, but the same combination appears only
+once. Rows are sorted by `ticket-id` in the same order as the ticket records
+(see [Ticket records](#ticket-records)), then by `addendum`, then by
+`claimant`. A ticket with no row is not authorised to merge into this parent.
+
+`done` checks the ticket's current claimant in `tickets.csv`, not the identity
+of whoever invokes `done`, so a tester submitting `done --remote` after
+recording manual results is accepted. A placeholder in `ticket-id` is replaced
+by the ticket number when the ticket is created on the tracker, and the
+placeholder moves to `alias`. A row with `ticket-id` `660.A` in one copy of the
+file and a row with `ticket-id` `812` and `alias` `660.A` in another are
+therefore recognised as the same row, so copies made before and after the
+ticket was created can still be matched.
 
 ### PRELIM queue
 
-`.rwf/ci/queue/` on the UMBRELLA branch holds one empty file per queued
-PRELIM, named after the PRELIM branch:
+`.rwf/ci/queue/` on the UMBRELLA branch holds one empty file per submitted
+PRELIM:
 
 | Directory | Contents |
 | --- | --- |
+| `waiting/` | PRELIMs whose dependencies are not yet `completed` in the parent. |
+| `queued/` | PRELIMs ready to be processed. |
 | `active/` | Zero or one PRELIM currently being processed. |
-| `queued/` | PRELIMs waiting to be processed. |
 | `timed-out/` | PRELIMs whose manual-test wait expired. |
 
-Queue transitions are file moves committed to the UMBRELLA branch:
+Each entry is named:
 
-1. `done --remote` adds its PRELIM to `queued/`, unless it is already present.
-2. When `active/` is empty, a randomly selected entry moves from `queued/` to
-   `active/`. Only the active PRELIM is tested, so time isn't spent on
-   candidates whose results would be invalidated by the next merge.
-3. On successful merge the active entry is removed. When its wait for manual
-   results expires, it moves to `timed-out/`.
-4. When `queued/` is empty, all `timed-out/` entries move back to `queued/`,
-   so none are forgotten.
+```text
+<PRELIM-branch>[=<id>,<id>…][~stop-on-fail]
+```
 
-A delayed CI wake-up continues processing after a timeout without keeping a
-runner busy. There is at most one pending wake-up per parent; a new
-`done --remote` for the same parent replaces it. A wake-up rechecks the
-queue's current state before acting.
+`=` lists the dependencies still incomplete (only in `waiting/`), and
+`~stop-on-fail` records that the submission asked for testing to stop at the
+first failure. `~` cannot appear in a branch name, so it separates
+unambiguously; `=` and `,` are legal in file names on every platform. For
+example, `PRELIM-issue-786.0.0.0=812~stop-on-fail`.
+
+Queue changes are file moves committed to the UMBRELLA branch and pushed with
+compare-and-swap. A rejected push is re-evaluated against the new tip, not
+replayed. A submission that finds dependencies incomplete commits its
+`waiting/` entry the same way, from the client, without starting CI.
+
+Only the active PRELIM is tested, so time isn't spent on candidates whose
+results would be invalidated by the next merge. In CI, only one `kickstart`
+runs per parent at a time: its job uses the concurrency group
+`rwf-merge-<parent-key>` without cancelling the one in progress.
+
+### `kickstart`
+
+```text
+rwf umbrella kickstart <parent-key> [--timed-out <PRELIM>] [--debug]
+```
+
+`kickstart` processes the parent's queue. `done --remote` runs it after
+queuing a ticket, and the manual-test timeout runs it directly with
+`--timed-out`. It runs in CI; run locally it fails unless `--debug` is given,
+in which case it runs the same procedure but logs instead of contacting
+anyone or setting up a timeout. The "local" branches below are taken by local
+`done`, which runs step 4 on its own ticket.
+
+1. If `waiting/` is not empty, move every entry whose dependencies are now
+   `completed` in the parent's `tickets.csv` to `queued/`.
+2. If `active/` is not empty and the active PRELIM is waiting on manual
+   tests:
+   1. If its manual results are complete, cancel its timeout action and
+      continue. With `~stop-on-fail`, a recorded `failed` counts as complete.
+   2. Otherwise, if this run was invoked with `--timed-out` naming the active
+      PRELIM, move it from `active/` to `timed-out/` and cancel its timeout
+      action.
+   3. Otherwise, stop.
+3. If `active/` is empty and `queued/` is not, move a randomly selected entry
+   from `queued/` to `active/`.
+4. If `active/` is not empty:
+   1. If the PRELIM doesn't exist on the parent's tip, create it there.
+   2. Run the outstanding automatic tests.
+   3. If all automatic tests passed and manual tests still need to run:
+      - Locally, run the manual tests and stop.
+      - Otherwise, contact the tester, set up a one-time deferred action that
+        runs `kickstart <parent-key> --timed-out <PRELIM>` after the
+        manual-test timeout, and stop.
+   4. If any test failed (`failed` or `skip-as-failed`):
+      - Locally, report the failure and stop.
+      - Otherwise, contact the author, remove the entry from `active/`, and
+        go to step 3.
+   5. If all tests passed (`succeeded` or `skip-as-succeeded`):
+      1. Set the version with `version next-parent [<bump-ver>]`.
+      2. Record the ticket as `completed` with
+         `tickets stop done <version>`.
+      3. Merge. On the server this is one atomic push of the parent and the
+         `UMBRELLA` branch, which also removes the entry from `active/`.
+      4. Tag.
+      5. Locally, stop. Otherwise, go to step 1, since the merge may have
+         released `waiting/` entries.
+   6. If some tests could not run (`incomplete`, for example a parse or build
+      failure):
+      - Locally, report the failure and stop.
+      - Otherwise, contact the author, remove the entry from `active/`, and
+        go to step 3.
+5. Otherwise, if `timed-out/` is not empty, move all its entries to `queued/`
+   and go to step 3.
+
+The deferred timeout action runs once. If the PRELIM it names is no longer the
+active one, or is no longer waiting on manual tests, it does nothing.
+
+### CMD branch cleanup
+
+`.rwf/cmd-clean/` on the UMBRELLA branch holds one empty file per CMD branch
+whose deletion was deferred, named after the branch. Before an UMBRELLA branch
+is deleted, every branch listed there is deleted. For `UMBRELLA-main`, which
+is never deleted, a daily scheduled CI job deletes listed CMD branches older
+than 30 days, measured from the commit that added the entry, and removes their
+entries.
 
 ## Breaking down a ticket
 
@@ -662,9 +1051,18 @@ umbrella is finished.
 A child may also be started speculatively, before its dependencies are
 complete; `start` warns that it is speculative and lists the incomplete
 dependencies (see [Ticket claims](#ticket-claims)). It also starts from the
-umbrella's current tip, so it does not yet contain its dependencies' work, and
-picks that work up when it is reintegrated with the umbrella's tip after they
-merge.
+umbrella's current tip, so it does not yet contain its dependencies' work.
+
+Speculative work is tested against a predefined interface shared with the
+dependency, using the executable-interface engine (record, replay and test;
+see #518, with the JavaScript implementation from #670). The provider proves
+it conforms with `test()` against a recording, and the speculative consumer
+runs `replay()` of the same recording in place of the provider. The child
+stops short of `done`: `rwf done --remote` puts it in `waiting/` until its
+dependencies are `completed`, and `kickstart` then rebuilds its PRELIM on the
+umbrella's tip, which now holds the real dependency, so that run is the real
+integration test. If it fails, nothing has merged and the ticket stays
+`active` for the author to fix.
 
 ### Graph file
 
@@ -762,6 +1160,24 @@ added as a comment. It contains:
 ## Remote Commands
 
 Only `--remote` commands ever trigger execution. An ordinary push never does.
+The one exception is the manual-test timeout, which runs
+`rwf umbrella kickstart` directly rather than through `.rwf/ci/rwf`.
+
+A remote command is the local command wrapped. On the CI VM, the wrapper:
+
+1. Checks and, if needed, registers RWF's Git merge drivers in the VM's
+   clone (see [Merge drivers](#merge-drivers)).
+2. Runs the same command on the source branch.
+3. Adds and commits the command's changes on the source branch, and pushes.
+   If the push is rejected because the branch has moved on, it pulls, which
+   merges the new tip into its commit using the merge drivers, and pushes
+   again, repeating until the push succeeds. If that merge reports a real
+   conflict, it does not push: it records the conflict in
+   `.rwf/ci/cmd-results.txt` and contacts the author.
+4. Writes the command's standard output and standard error to
+   `.rwf/ci/cmd-results.txt`, and adds, commits and pushes it on the CMD
+   branch. `done --remote` is the only command that behaves differently (see
+[Remote done](#remote-done)).
 
 Remote-capable commands can take `--remote [--poll [<seconds> ...]]` which
 updates the `.rwf/ci/rwf` file, which triggers a CI action.  The `.rwf/ci/rwf`
@@ -784,7 +1200,16 @@ rwf remote-status [<cmd-number>] [--poll [<seconds> ...]]
 
 Without `<cmd-number>`, it reports the most recent command.
 
-`parent`, `resume`, `fix`, `pause`, and shell activation are local-only.
+`start`, `pause`, `resume`, `reclaim`, `abort` and `done` all accept
+`--remote`, because a worker operating only through the Git host, such as
+ChatGPT, has no other way to change a ticket's state. Run remotely, they act
+on the branch as pushed: a remote `pause` or `abort` creates its `PAUSE-` or
+`ABORT-` branch with nothing stored, since any work has already been pushed,
+and a remote `resume` or
+`reclaim` records the new start without switching any checkout. Only a local
+`pause` appends to `last-paused.txt`.
+
+`parent`, `fix`, and shell activation are local-only.
 They reject `--remote` with an explanation that the operation acts on the
 caller's local checkout or shell. Their help and tab completion do not offer
 `--remote` or its dependent polling options. The commands remain available locally.
@@ -816,17 +1241,30 @@ server when deferred. An applicable failure prevents merge.
 By default all selected tests are run, regardless of failures. Add
 `--stop-on-fail` to stop at the first failure, e.g.
 `rwf test --stop-on-fail (regression|integration) [particular-test-ids...]`.
+`done` and `kickstart` forward it to testing.
 
-A test that cannot be run, for example because of a parse or build error or
-an infrastructure failure, is INCOMPLETE. An INCOMPLETE result gets no version
-id or tag.
+Every test gets an explicit result:
 
-Results are appended to `.rwf/ci/test-results/<id-range>/<issue>.jsonl`, with
-the originating `source`, tester identity, tested source and relevant test and
-environment information. Remaining tests and outcomes are determined from the
-catalogues and these logs, without a separate pending-results file. AIs are
-trusted for now. `.rwf/ci/testers.txt` describes accepted testers when that
-policy is applied; ticket ownership and test-result attribution remain distinct.
+| Result | Meaning |
+| --- | --- |
+| `succeeded` | Ran and passed. |
+| `failed` | Ran and failed. |
+| `skip-as-succeeded` | Not run, and treated as passed. |
+| `skip-as-failed` | Not run, and treated as failed. Tests not run because of `--stop-on-fail` get this result. |
+| `incomplete` | Could not run, for example because of a parse, build or infrastructure failure. Recorded on the server only. |
+
+Not having run is evidence, so a skipped test is recorded, never omitted. The
+newest result for each test decides, so a test recorded as `skip-as-failed`
+runs again on the next attempt. How results decide the outcome and its tag is
+under [Done](#done).
+
+Results are appended to `.rwf/ci/test-results/<id-range>/<issue>.jsonl`. Each
+record holds the originating `source`, the ticket's claimant, the tester's
+identity and machine, the tested source and the relevant test and environment
+information. Remaining tests and outcomes are determined from the catalogues
+and these logs, without a separate pending-results file. AIs are trusted for
+now. `.rwf/ci/testers.txt` describes accepted testers when that policy is
+applied; ticket ownership and test-result attribution remain distinct.
 
 ### Temporary Tests
 
@@ -874,7 +1312,7 @@ regression tests.
 If doing integration testing and there are manual tests, then it should look like this:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [--manual|particular-test-ids...]
 
 # Runs integration tests.  Automated first, manual second.
@@ -882,7 +1320,7 @@ $ rwf test integration [--manual|particular-test-ids...]
 # A is the current number of manual tests already reported succeeded or failed.
 # B is the total number of manual tests to be done.
 
-<user> <system> <repo-dir> RWF MIT A/B (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF MIT A/B (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test [succeeded|failed]
 ```
 
@@ -891,92 +1329,202 @@ A manual test declares a command that RWF runs, typically bringing up a GUI;
 RWF waits for it to finish and returns to the prompt, where the tester reports
 the outcome.
 
+The tester and machine are recorded with each manual result:
+
+```text
+rwf test integration --manual [--tester <claimant>] [--machine <info>]
+```
+
+`<claimant>` is defined under [Claimant](#claimant). It defaults to the
+claimant running the command.
+
 To only run the automated integration tests, do the following:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration --automatic
 ```
 
 Counting the tests can be done by:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [--manual|--automatic|particular-test-ids...] --count
 ```
 
 Remote `done` completes all required automatic tests before emailing the manual
-tester. The queue's active PRELIM waits for manual results for the duration
-configured in `.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `45` is 45 seconds,
-`2:30` is 2 minutes 30 seconds, and `1:02:30` is 1 hour 2 minutes 30 seconds.
-On expiry, the PRELIM moves to `timed-out/` so other submissions progress. It
-stays unmerged until its required manual results pass; timeout is not test
-failure.
+tester, and only requests manual tests once they have all passed. The queue's
+active PRELIM waits for manual results for the duration configured in
+`.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
+`1:02:30` is 1 hour 2 minutes 30 seconds. On expiry, the PRELIM moves to
+`timed-out/` so other submissions progress. It stays unmerged until its
+required manual results pass; timeout is not test failure.
 
-An absent or empty timeout file defaults to `0`. In CI, zero moves the PRELIM
-to `timed-out/` without waiting while preserving the outstanding manual-test
-obligation. For local execution outside CI, return to the `[MIT A/B]` shell
-prompt so the tester can perform and report the manual tests.
+The minimum timeout is one hour, so that testers aren't sent repeated requests
+and idle VMs aren't started in quick succession. An absent or empty timeout
+file means one hour; a configured value below one hour is rejected. For local
+execution outside CI, `done` returns to the `[MIT A/B]` shell prompt so the
+tester can perform and report the manual tests.
 
 ## Pausing a Ticket
 
-This is similar in purpose to git stash, but the work is saved as an ordinary
-commit on the issue branch.
+This is like `git stash`, but the work is stored on an ordinary branch, so once
+that branch is pushed it can be resumed from another clone or by another
+worker, and the ticket's state changes.
+
+Nothing is pushed unless the user explicitly pushes it, so `pause`, `abort`,
+`resume` and `reclaim` work locally without a connection. A remote `pause` or
+`abort` reaches the server because the remote-command wrapper pushes what it
+ran (see [Remote Commands](#remote-commands)).
+
+`pause --push` and `abort --push` also push the `PAUSE-` or `ABORT-` branch. If
+the ticket is already paused or aborted, they push the existing branch without
+storing anything again, so a stop made offline can be published later.
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
-$ rwf pause [-u|--include-untracked|-a|--all]
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+$ rwf pause [<store>]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf parent
 
 <user> <system> <repo-dir> RWF (parent-branch)
 $ # do what needs to be done
 
 <user> <system> <repo-dir> RWF (parent-branch)
-$ rwf resume [<ticket-id> [<addendum>]] [--user <user>] [--agent <agent-name> <chat-id> [<session-id>]] [--reclaim]
+$ rwf resume [<ticket-id> [<addendum>]] [--claimant <claimant>]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
 $ # back to where you were.
 ```
 
-`pause` creates exactly one commit at the branch tip, marked with
-`RWF-Pause: 1` in its message. Plain `pause` saves staged and unstaged changes
-to tracked files; `-u`/`--include-untracked` also saves untracked files;
-`-a`/`--all` also saves ignored files. A clean worktree produces an empty
-pause commit. The pause commit is ordinary branch history that travels with
-push and fetch. `pause` stays on the issue branch; use `rwf parent` to switch
-away. After a successful pause, the arguments for resuming it are appended to
+#### Storing the work
+
+`pause` and `abort` never commit the work itself to the issue branch. They
+first commit the stop to the ticket's `claim-history` on the issue branch,
+whose tip is then `B`. Then they create a separate branch at `B`,
+`PAUSE-<issue-key>` or `ABORT-<issue-key>`, holding the work. The branch is
+always created, even when
+nothing is stored, so its existence is the record that the ticket was paused
+or aborted. It holds up to two commits:
+
+| Commit | Message | Holds |
+| --- | --- | --- |
+| First, on `B` | `RWF-STAGED` | The staged changes. |
+| Second, on the first or on `B` | `RWF-UNSTAGED` | The selected unstaged changes, untracked files and ignored files. |
+
+Either commit is left out when it would be empty. A branch with no commits has
+nothing to recover.
+
+`<store>` selects what is stored, mapping to the `git stash` switches for
+those used to them:
+
+| Switch | Stores | `git stash` equivalent |
+| --- | --- | --- |
+| *(none)* | `--staged --modified` | `git stash` |
+| `--staged` | Staged changes. | `--staged` |
+| `--modified` | Unstaged changes to tracked files. | |
+| `--untracked [<file>...]` | Untracked files: all of them, or only those named. | `-u` with a pathspec |
+| `--all` | Everything, including ignored files. | `-a` / `--all` |
+| `-u`, `--include-untracked` | `--staged --modified --untracked` | `-u` / `--include-untracked` |
+| `-a` | `--all` | `-a` |
+
+Changes that are not selected are left as `git stash` leaves them.
+
+`--all` stores ignored files, which are often build output or local secrets
+such as `.env` files. Unlike a stash, the `PAUSE-` or `ABORT-` branch is meant
+to be pushed, and pushing it publishes them. So `--all` lists the ignored files
+it would store and stops, telling the user to repeat the command with
+`--do-it-anyway` to proceed. It also says that `git stash` is an alternative
+that is never published, but that it does not change the ticket's state.
+
+`pause` stays on the issue branch; use `rwf parent` to switch away. After a
+successful local pause, the arguments for resuming it are appended to
 `<worktree-git-dir>/rwf/last-paused.txt`.
 
-`resume` switches to the existing issue branch and continues from its tip. It
-does not decode, remove or restore the pause commit, and the pre-pause
-staged/unstaged distinction is not restored. Without arguments, it resumes the
-last entry in `last-paused.txt`. `resume` fails if there is no branch to
-resume.
+#### Restoring the work
 
-`resume` fails if the resuming identity differs from the ticket's claimant,
-unless `--reclaim` is given, which replaces the claimant. `--reclaim` also
-fails if the identity is the same as the current claimant.
+`resume` and `reclaim` check out the issue branch, still at `B`, and restore
+the stored work exactly as it was:
 
-`start` fails if the branch already exists; use `resume` instead.
+- The working tree gets the files of the stop branch's tip commit.
+- The index gets the tree of the `RWF-STAGED` commit, or `B`'s tree if there
+  is none.
+- HEAD stays at `B`.
+
+Staged changes therefore come back staged, unstaged changes unstaged, and
+untracked files untracked. The `PAUSE-` or `ABORT-` branch is then deleted
+locally, and the new start is committed to the ticket's `claim-history` on the
+issue branch. A branch that is never resumed or reclaimed stays, as the record
+of the stored work. Resuming or reclaiming from another clone requires the
+branch to have been pushed.
+
+If the stop branch was pushed, its server copy remains until it is deleted
+there. `resume --push` and `reclaim --push` push the issue branch and delete
+the server's stop branch together, in one atomic push. If the ticket has
+already been resumed or reclaimed locally, they do only that push. Until then,
+a stale server copy is harmless: it is ignored once the ticket's
+`claim-history` on the issue branch records a newer `resume` or `reclaim`.
+
+If the issue branch has moved since the pause despite the hook below, the
+stored changes are applied onto its new tip with a three-way merge, as
+`git stash apply` does, and any conflicts are reported.
+
+Without arguments, `resume` resumes the last entry in `last-paused.txt`.
+`resume` fails if there is no branch to resume, and requires the resuming
+claimant to match the last claimant; a different claimant uses `rwf reclaim`
+(see [Ticket commands](#ticket-commands)).
+
+#### Guarding a stopped ticket
+
+While a `PAUSE-` or `ABORT-` branch exists, the issue branch must not move, or
+the stored work would no longer apply cleanly. RWF installs a Git
+`reference-transaction` hook, which Git runs before any branch is updated, by
+a commit, merge, cherry-pick, rebase, reset or pull. The hook rejects any
+update to the issue branch while its `PAUSE-<issue-key>` or
+`ABORT-<issue-key>` exists, before anything changes, and tells the user to run
+`rwf resume`. It ignores every other update, including fetches. It also ignores
+a stop branch, local or fetched from the server, when the `claim-history` at
+the issue branch's tip records a `resume` or `reclaim` newer than that stop,
+so a server copy left behind after a resume does not block anyone.
+
+Like the merge drivers, a hook is never taken from the repository, so RWF
+installs it in each clone, on `rwf init`, `pause` and `abort`. RWF owns a
+clearly marked block within the hook file and only replaces that block, leaving
+anything else in the file untouched; if the existing hook cannot take such a
+block, RWF refuses with an explanation rather than overwrite it. The hook can
+be bypassed, and it does not apply to commits made through the Git host's own
+interface; RWF's commands check for the stop branches themselves.
+
+`start` fails if the branch already exists; use `resume` instead, or
+`start --reopen` for a completed ticket.
 
 ## Tests and Versioning
 
-Tests can run individually or as a group. Initialize `Q=0, R=0` before the
-ticket's first test. Before testing a changed implementation, increment Q once
-and reset R to zero. Reintegrating unchanged implementation against a newer
-parent increments R. If both change, increment Q and reset R to zero.
-Additional tests, unchanged retries and test-log-only commits reuse the
-prepared version without incrementing either counter.
+Tests can run individually or as a group. An issue branch's test version is
+`vX.Y.Z-issue.P.Q.R.S`, where `P` is the ticket ID and:
 
-When `done` prepares a PRELIM for merging into an umbrella, it reads the
-parent's version and increments it (Q+1, R=0), and the merge result carries
-that version. Each child would otherwise set the shared version to its own
-issue number, either relabelling the umbrella or conflicting with other
-children. When the destination is `main`, the stable version is incremented
-according to the ticket's `bump-ver` value instead. Both happen when the
-PRELIM is prepared, before its tests run.
+| Counter | Counts | Incremented | Reset to 0 |
+| --- | --- | --- | --- |
+| `Q` | The round | By `start --reopen` | Never |
+| `R` | Changed implementations; test code counts as code | Before testing a changed implementation | When `Q` is incremented |
+| `S` | Times an unchanged implementation is reintegrated onto a moved parent | Before testing against a newer parent | When `Q` or `R` is incremented |
+
+All three start at 0. Additional tests, unchanged retries, test-log-only commits
+and runs that ended `incomplete` reuse the prepared version without
+incrementing any counter.
+
+These are the issue branch's own test versions, set when tests start and
+tagged when they finish.
+
+Merging sets one further version, once, when it has been decided that this is
+what merges: step 4.5.1 of [`kickstart`](#kickstart) runs
+`version next-parent [<bump-ver>]`. Merging into an umbrella takes the
+parent's version and increments it (R+1, S=0); merging into `main` increments
+the stable version according to the ticket's `bump-ver`. Each child would
+otherwise set the shared version to its own issue number, either relabelling
+the umbrella or conflicting with other children. The tests that ran before it
+remain valid, because version preparation only changes version data.
 
 The test results are committed in the repo under
 `.rwf/ci/test-results/<id-range>/<issue>.jsonl`.  The `<id-range>` is to prevent
@@ -984,13 +1532,14 @@ overfilling a directory with files causing performance issues and/or failures.
 Each range spans 1,000 issue numbers: `0-999`, `1000-1999`, and so on.
 For example, issue 109 uses `0-999/109.jsonl`.
 
-Each JSONL test-result record contains `"source": "<ticket-id>[-<addendum>]"`,
+Each JSONL test-result record contains `"source": "<ticket-id>.<round>[-<addendum>]"`,
 identifying the originating ticket and optional addendum. This remains the
 same when its results are copied or integrated into another branch.
 
-On test failure, record the failure tag `v<version>-CI-FAIL`.
-Create the success tag `v<version>` after successful integration, following
-the test, completion commit, merge and tag order under [Done](#done).
+Tags follow the outcome table under [Done](#done): `v<version>-CI-FAIL` and
+`v<version>-CI-SKIP-FAIL` when testing ends, and `v<version>` or
+`v<version>-CI-SKIP` after a successful merge, in the order test, record
+completion, merge, tag.
 Version preparation changes version data through `.rwf/repo/version`; it must
 not change implementation code. Recording completion and creating the tag do
 not require repeating tests for the unchanged implementation.
