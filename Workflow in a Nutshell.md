@@ -104,17 +104,17 @@ current-ticket selection.
 
 ### Branch names
 
-An issue branch is named `issue-<ticket-id>.<round>[-<addendum>]--<title>`, where
+An issue branch is named `issue.<ticket-id>.<round>[-<addendum>]--<title>`, where
 `<title>` is the ticket's title made safe for a branch name: lowercase words
 joined by hyphens, with punctuation removed. The first `--` separates the
-stable key `issue-<ticket-id>.<round>[-<addendum>]` from the title. An addendum may not
+stable key `issue.<ticket-id>.<round>[-<addendum>]` from the title. An addendum may not
 contain `--`; the title may.
 
 `<round>` is the ticket's round, the `Q` of its version (see
 [Tests and Versioning](#tests-and-versioning)): `0` when the ticket is first
 started, incremented each time it is reopened. It is always present, so the
-first round of ticket 9 is `issue-9.0` and of placeholder `660.A` is
-`issue-660.A.0`.
+first round of ticket 9 is `issue.9.0` and of placeholder `660.A` is
+`issue.660.A.0`.
 
 RWF identifies a branch only by its stable key; the title is there for people
 reading branch lists. When the ticket's title changes, the branch is renamed
@@ -653,37 +653,37 @@ The `RWF` in the prompt shows that the bash hooks are active.
 <user> <system> <repo-dir> RWF (<git-branch>)
 $ rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ # branch made from <git-branch>, starting with its identity commit
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ # agent creates the RED test (optional) and adds
-  # `issue-<ticket>-<regression-test-name>` to the regression catalogue and/or
-  # `issue-<ticket>-[manual--]<integration-test-name>` to the integration catalogue and/or
-  # `issue-<ticket>-[temp--]<test-name>` to the temporary catalogue.
+  # `issue.<ticket>-<regression-test-name>` to the regression catalogue and/or
+  # `issue.<ticket>-[manual--]<integration-test-name>` to the integration catalogue and/or
+  # `issue.<ticket>-[temp--]<test-name>` to the temporary catalogue.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test RED # must fail
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ # agent implements task
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test GREEN # must succeed, if not go back to "agent implements task"
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test regression [particular-test-ids...] # optional.  If not done, will be done on DONE.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [particular-test-ids...] # optional.  If not done, will be done on DONE.
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ git push
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf done --remote
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf parent
 
 <user> <system> <repo-dir> RWF (<git-branch>)
@@ -734,9 +734,9 @@ A ticket's first PRELIM starts at the parent's tip and merges in the issue
 branch's tip, so the parent is its first parent. After that, whenever the
 parent's tip has moved, a new PRELIM starts at the parent's new tip and merges
 in the latest PRELIM's tip. Fixes go on the latest PRELIM. A PRELIM is named
-`PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, after the latest version
+`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, after the latest version
 on the ticket's commit it merges in, which is the version in hand rather than
-the one about to be tested; for example `PRELIM-issue-9.0.2.0`. For each ticket, only
+the one about to be tested; for example `PRELIM-issue.9.0.2.0`. For each ticket, only
 the latest PRELIM is ever considered for testing and merging. Older PRELIMs
 are ignored, even when the latest fails; RWF never falls back to an older one.
 
@@ -827,7 +827,7 @@ worktree's index or files.
 
 If moving to the tip of the parent fails, the agent is signalled by email, so
 that they can pull the repo, fix the merge on the latest
-`PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, optionally test it, push
+`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, optionally test it, push
 it and then run `rwf done --remote` to have the remaining tests executed.
 
 Test results are only used for validation when the tester is trusted. For now,
@@ -835,9 +835,9 @@ everyone is trusted. Security work is deferred.
 
 If remaining tests done on server show failure, the agent will be contacted by
 email, or the agent can look at the test results using `rwf test results
-issue-<ticket-id> [--remote [--poll [<seconds> ...]]]`.  Without `--remote` it
+issue.<ticket-id> [--remote [--poll [<seconds> ...]]]`.  Without `--remote` it
 reports the local test results.  On test failure, just like merge failure, agent
-will edit the latest `PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
+will edit the latest `PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
 and then submit `rwf done --remote`.
 
 `rwf fix <ticket-id> [<addendum>]` makes it easy to come back to the latest
@@ -850,19 +850,19 @@ $ git pull
 <user> <system> <repo-dir> RWF (<git-branch>)
 $ rwf fix <ticket-id> [<addendum>]
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ # <Q>.<R>.<S> are the latest ones.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ rwf test results  # optionally look at the test results locally.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ # do fixes.
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ git push
 
-<user> <system> <repo-dir> RWF (PRELIM-issue-<ticket-id>.<Q>.<R>.<S>[-<addendum>])
+<user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ rwf done --remote
 ```
 
@@ -969,7 +969,7 @@ Each entry is named:
 `~stop-on-fail` records that the submission asked for testing to stop at the
 first failure. `~` cannot appear in a branch name, so it separates
 unambiguously; `=` and `,` are legal in file names on every platform. For
-example, `PRELIM-issue-786.0.0.0=812~stop-on-fail`.
+example, `PRELIM-issue.786.0.0.0=812~stop-on-fail`.
 
 Queue changes are file moves committed to the UMBRELLA branch and pushed with
 compare-and-swap. A rejected push is re-evaluated against the new tip, not
@@ -1366,7 +1366,7 @@ multiple independent tests is a reason to revisit ticket decomposition;
 combining independent tests inside one test to disguise that need is not
 acceptable. Existing required regression and integration coverage still runs.
 
-The ticket's RED/GREEN test is its single `issue-<ticket-id>-<description>`
+The ticket's RED/GREEN test is its single `issue.<ticket-id>-<description>`
 entry in `.rwf/ci/tests-regression.json`. `rwf test RED` and `rwf test GREEN`
 take no test name; they error if the ticket has no such entry or more than one.
 
@@ -1392,7 +1392,7 @@ regression tests.
 If doing integration testing and there are manual tests, then it should look like this:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [--manual|particular-test-ids...]
 
 # Runs integration tests.  Automated first, manual second.
@@ -1400,11 +1400,11 @@ $ rwf test integration [--manual|particular-test-ids...]
 # A is the current number of manual tests already reported succeeded or failed.
 # B is the total number of manual tests to be done.
 
-<user> <system> <repo-dir> RWF MIT A/B (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF MIT A/B (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test [succeeded|failed]
 ```
 
-Manual integration tests are named `issue-<ticket-id>-manual--<description>`.
+Manual integration tests are named `issue.<ticket-id>-manual--<description>`.
 A manual test declares a command that RWF runs, typically bringing up a GUI;
 RWF waits for it to finish and returns to the prompt, where the tester reports
 the outcome.
@@ -1421,14 +1421,14 @@ claimant running the command.
 To only run the automated integration tests, do the following:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration --automatic
 ```
 
 Counting the tests can be done by:
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test integration [--manual|--automatic|particular-test-ids...] --count
 ```
 
@@ -1462,10 +1462,10 @@ the ticket is already paused or aborted, they push the existing branch without
 storing anything again, so a stop made offline can be published later.
 
 ```
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf pause [<store>]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf parent
 
 <user> <system> <repo-dir> RWF (parent-branch)
@@ -1474,7 +1474,7 @@ $ # do what needs to be done
 <user> <system> <repo-dir> RWF (parent-branch)
 $ rwf resume [<ticket-id> [<addendum>]] [--claimant <claimant>]
 
-<user> <system> <repo-dir> RWF (issue-<ticket-id>.<round>[-<addendum>]--<title>)
+<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ # back to where you were.
 ```
 
