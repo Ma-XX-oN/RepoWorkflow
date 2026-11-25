@@ -1,7 +1,50 @@
-# Workflow in a Nutshell
+# Workflow in a Nutshell <!-- omit from toc -->
 
 This document is authoritative. Where other RWF documents conflict with it,
 this document wins and the other documents are to be brought into line.
+
+- [Files](#files)
+  - [Branch names](#branch-names)
+  - [Claimant](#claimant)
+  - [Ticket claims](#ticket-claims)
+  - [Parent identity](#parent-identity)
+  - [Version bump](#version-bump)
+  - [Ticket state](#ticket-state)
+  - [Ticket commands](#ticket-commands)
+  - [Ticket records](#ticket-records)
+    - [Layout](#layout)
+    - [Interface](#interface)
+    - [Ordering and merging](#ordering-and-merging)
+  - [Merge drivers](#merge-drivers)
+  - [Ticket synchronization](#ticket-synchronization)
+- [Initialisation](#initialisation)
+  - [Repository adapter scripts](#repository-adapter-scripts)
+- [Typical Workflow](#typical-workflow)
+- [Done](#done)
+  - [Remote done](#remote-done)
+- [Umbrella branches](#umbrella-branches)
+  - [Merge authorisation](#merge-authorisation)
+  - [PRELIM queue](#prelim-queue)
+  - [`kickstart`](#kickstart)
+  - [CMD branch cleanup](#cmd-branch-cleanup)
+- [Breaking down a ticket](#breaking-down-a-ticket)
+  - [Graph file](#graph-file)
+  - [Placeholders](#placeholders)
+  - [Creating the tickets](#creating-the-tickets)
+  - [Breakdown note](#breakdown-note)
+- [Remote Commands](#remote-commands)
+- [Testing](#testing)
+  - [Temporary Tests](#temporary-tests)
+  - [Regression Tests](#regression-tests)
+  - [Integration Tests](#integration-tests)
+- [Pausing a Ticket](#pausing-a-ticket)
+  - [Storing the work](#storing-the-work)
+  - [Restoring the work](#restoring-the-work)
+  - [Guarding a stopped ticket](#guarding-a-stopped-ticket)
+- [Tests and Versioning](#tests-and-versioning)
+  - [Version commands](#version-commands)
+  - [Running Tests](#running-tests)
+  - [Merging to Parent](#merging-to-parent)
 
 ## Files
 
@@ -59,12 +102,20 @@ UMBRELLA-<parent-key>             (orphan branch, one per merge destination)
 <worktree-git-dir>/
 └── rwf/
     └── last-paused.txt
+
+<git-common-dir>/
+└── rwf/
+    └── locks/
+        └── <parent-key>.lock
 ```
 
 `<worktree-git-dir>` is the directory returned by Git for this checkout's
 administrative files: normally `.git`, or the associated worktree Git directory
 for a linked worktree. These local files are not committed or shared between
 worktrees. A worker operating directly through the Git host does not require them.
+
+`<git-common-dir>` is Git's common directory for the clone, shared by all its
+worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 
 | File | Purpose |
 | --- | --- |
@@ -84,6 +135,7 @@ worktrees. A worker operating directly through the Git host does not require the
 | `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination. See [Umbrella branches](#umbrella-branches). |
 | `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
 | `RepoWorkflow/version` | The only interface for reading and changing `.rwf/version.txt`. See [Version commands](#version-commands). |
+| `<git-common-dir>/rwf/locks/<parent-key>.lock` | Lock file for local `done` into that parent, shared by all worktrees in the clone. See [Done](#done). |
 | `<worktree-git-dir>/rwf/last-paused.txt` | Line stack of arguments for `rwf resume <ticket-id> [<addendum>]`. Pause appends an entry after successfully checkpointing work. Argumentless resume uses the last entry and removes it only after successful resume. Explicit resume removes its matching entry while preserving the others. |
 
 Each test-result record includes `"source": "<ticket-id>.<round>[-<addendum>]"`, tester
@@ -396,7 +448,8 @@ ending in `|`:
 - `<start-kind>` is `start`, `resume`, `reclaim` or `reopen`; `<stop-kind>`
   is `done`, `pause` or `abort`. Times are UTC ISO 8601.
 - The stop field is empty while the work is ongoing.
-- `v<version>` is the ticket's last version when the work stopped.
+- `tickets stop` records what `version current` prints (see
+  [Version commands](#version-commands)).
 - `+staged`, `+tracked` and `+untracked` say what the `PAUSE-` or `ABORT-`
   branch stored: staged changes, unstaged changes to tracked files, and
   untracked (including ignored) files respectively. A branch with nothing
@@ -415,7 +468,7 @@ without changing its callers:
 ```text
 tickets add (<id> <alias> <title> <dependencies> <bump-ver>)...
 tickets start (start|resume|reclaim|reopen) <claimant>
-tickets stop (done|pause|abort) <version> [--staged] [--tracked] [--untracked]
+tickets stop (done|pause|abort) [--staged] [--tracked] [--untracked]
 tickets list [<id>...]
 tickets update (<id> <alias> <title> <dependencies> <bump-ver>)... [--override]
 ```
@@ -657,10 +710,11 @@ $ rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
 $ # branch made from <git-branch>, starting with its identity commit
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ # agent creates the RED test (optional) and adds
-  # `issue.<ticket>-<regression-test-name>` to the regression catalogue and/or
-  # `issue.<ticket>-[manual--]<integration-test-name>` to the integration catalogue and/or
-  # `issue.<ticket>-[temp--]<test-name>` to the temporary catalogue.
+$ # Optionally (more mandatory than optional), agent creates the RED test and
+  # adds `issue.<ticket>-<regression-test-name>` to the regression catalogue
+  # and/or `issue.<ticket>-[manual--]<integration-test-name>` to the integration
+  # catalogue and/or `issue.<ticket>-[temp--]<test-name>` to the temporary
+  # catalogue.
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test RED # must fail
@@ -722,6 +776,13 @@ anything in `waiting/`, `queued/`, `active/` or `timed-out/`, because that
 parent is being merged on the server. Otherwise it runs step 4 of the
 [`kickstart` procedure](#kickstart) on its own ticket, as a local run.
 
+Local `done` takes an OS file lock on
+`<git-common-dir>/rwf/locks/<parent-key>.lock` before reading the parent's tip,
+and holds it through PRELIM creation, testing and the conditional parent update.
+Another local `done` into the same parent waits for the lock, then reads the
+parent's new tip. The OS releases the lock when the process holding it ends,
+including after a crash, so no separate cleanup is needed.
+
 **`done --remote`** submits the ticket to the parent's queue. If any
 dependency is incomplete, the client adds a `waiting/` entry itself, without
 starting CI. Otherwise CI adds the PRELIM to `queued/`, unless it is already
@@ -730,28 +791,82 @@ present, and runs `rwf umbrella kickstart <parent-key>`.
 `--stop-on-fail` is forwarded to testing and recorded in the queue entry (see
 [PRELIM queue](#prelim-queue)).
 
-A ticket's first PRELIM starts at the parent's tip and merges in the issue
-branch's tip, so the parent is its first parent. After that, whenever the
-parent's tip has moved, a new PRELIM starts at the parent's new tip and merges
-in the latest PRELIM's tip. Fixes go on the latest PRELIM. A PRELIM is named
-`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, after the latest version
-on the ticket's commit it merges in, which is the version in hand rather than
-the one about to be tested; for example `PRELIM-issue.9.0.2.0`. For each ticket, only
-the latest PRELIM is ever considered for testing and merging. Older PRELIMs
-are ignored, even when the latest fails; RWF never falls back to an older one.
+A ticket's first PRELIM is created from its issue branch, merging with the
+parent if it advanced since the issue branch's initial branch point. After
+that, whenever the parent's tip has moved, a new PRELIM is created merging the
+latest parent with the latest PRELIM. Fixes go on the latest PRELIM. For each
+ticket, only the latest PRELIM is ever considered for testing and merging. Older
+PRELIMs are ignored, even when the latest fails; RWF never falls back to an
+older one.
 
-Both sides of a PRELIM merge have changed the version, so each PRELIM merge
-first aligns the ticket's version with the parent's and afterwards restores it
-(see step 4.1 of [`kickstart`](#kickstart)). The merge then only conflicts
-where the code does.
+When creating a new PRELIM, RWF does the following on the issue branch for the
+first PRELIM, or on the latest PRELIM otherwise:
 
-For example, issue 9 merging into its umbrella, issue 5. Each node stands for
-its code, version and test-evidence commits collapsed into one, with any tag on
-the last of them. `vX-iP.R.S` stands for `vX.Y.Z-issue.P.Q.R.S` with `Q` = 0,
-and `PRELIM-iP.R.S` for `PRELIM-issue-P.Q.R.S`.
+1. Execute `version align`:
+   1. Make sure there are no modifications to tracked files.
+   2. Remember `X`, `Y`, `Z` in the current `version.txt`.
+   3. Take `P` and `Q` from the branch name.
+   4. If the current branch is an issue branch, then:
+      1. If `version.txt` contains `issue.<P>.<Q>.`, then take `R` and `S`
+         from `version.txt`.
+      2. Else, `R` is `-1`, and `S` is `1` if going to merge off of a new
+         umbrella tip or `0` if using the same tip.
+   5. Else, if `version.txt` contains `issue.<P>.<Q>.`, then take `R` and `S`
+      from `version.txt`.
+   6. Else:
+      1. Take `R` from the branch name.
+      2. `S` is `S` from the branch name + (`1` if going to merge off of a new
+         umbrella tip, or `0` if using the same tip).
+   7. Make the variable `PrelimBranch`
+      `"PRELIM-issue.<P>.<Q>.<R>.<S>[-<addendum>]"` using the values above, for
+      example `PRELIM-issue.9.0.2.0`.
+   8. If `R != -1`, then:
+      1. Copy `version.txt` from the parent's current tip to the current
+         branch.
+      2. Execute `version-update`.
+      3. Commit with the message `RWF-VERSION`, unless no change is detected.
+2. Create the branch with the `PrelimBranch` name, merging with the parent's
+   new tip if it is different from where the current branch was branched
+   from. When merging, the PRELIM starts at the parent's tip and merges in the
+   current branch, so the parent is its first parent.
+
+Because both sides of the merge carry the parent's version, the merge only
+conflicts where the code does. The ticket's own version is set again when its
+next test starts (see [Running Tests](#running-tests)).
+
+In the examples below, issue 9 merges into its umbrella, issue 5. Each node
+stands for its code, version and test-evidence commits collapsed into one, with
+any tag on the last of them. `vX-iP.R.S` stands for `vX.Y.Z-issue.P.Q.R.S` with
+`Q` = 0, and `PRELIM-iP.R.S` for `PRELIM-issue.P.Q.R.S`.
+
+The simplest case, where the umbrella has not moved:
 
 ```text
-ver tag added:     v4-i5.1.0             v4-i5.2.0                  v4-i5.3.0    v4-i5.4.0
+ver tag added:                v4-i5.0.0
+                                   ↓
+umbrella 5:      u1 ------------- u2
+                  \              /
+PRELIM-i9.-1.0:    \ p1.0 -- p1.1
+                    \ |        ↑
+issue 9:             i1        |
+                               |
+ver txt added:             v4-i9.0.0
+ver type tag:               SUCCESS
+```
+
+- `i1` is the implementation, never tested.
+- `p1.0` is `i1` itself: the umbrella has not moved, so the PRELIM is created
+  directly at `i1`, with no merge. It is named after the inferred version
+  `-1.0`, so nothing needs aligning.
+- `p1.1` is the first test. `R` goes from `-1` to `0`, giving `v4-i9.0.0`,
+  which passed.
+- `u2` is the merge into the umbrella, and the umbrella's first version,
+  `v4-i5.0.0`.
+
+A longer example, where the umbrella moves and tests fail:
+
+```text
+ver tag added:     v4-i5.0.0             v4-i5.1.0                  v4-i5.2.0    v4-i5.3.0
                         ↓                    ↓                           ↓           ↓
 umbrella 5:      u1 -- u2 ----------------- u3 ------------------------ u4 -------- u5
                   \     \                    \                           \         /
@@ -781,7 +896,7 @@ ver type tag:                        FAIL              no tag        no tag     
 - `p3.1` is the next merge with the umbrella, needed only because `u4` was
   added.
 - `p3.2` passed. Before merging into the umbrella, the version is updated to
-  `v4-i5.4.0`.
+  `v4-i5.3.0`.
 
 `i1`–`i4` blown up, showing the tests on the issue branch:
 
@@ -1008,35 +1123,27 @@ anyone or setting up a timeout. The "local" branches below are taken by local
    from `queued/` to `active/`.
 4. If `active/` is not empty:
    1. If the ticket has no PRELIM, or the parent's tip has moved since its
-      latest PRELIM started, start a new PRELIM (see [Done](#done)). The
-      ticket side is the latest PRELIM, or the issue branch for the first
-      PRELIM.
-      1. Align: on the ticket side, set the version to the parent's with
-         `version set <parent-version>`, and commit it.
-      2. Merge: start the new PRELIM at the parent's tip and merge in the
-         ticket side's tip.
-      3. Restore: set the version to the parent's `X.Y.Z` with the `P.Q.R.S`
-         in the new PRELIM's name, using `version set`, and commit it.
-   2. Run the outstanding automatic tests.
+      latest PRELIM was created, create a new PRELIM (see [Done](#done)).
+   2. Run the outstanding automatic tests (see [Running Tests](#running-tests)).
    3. If all automatic tests passed and manual tests still need to run:
       - Locally, run the manual tests and stop.
       - Otherwise, contact the tester, set up a one-time deferred action that
         runs `kickstart <parent-key> --timed-out <PRELIM>` after the
         manual-test timeout, and stop.
    4. If any test failed (`failed` or `skip-as-failed`):
-      - Tag the PRELIM's tip with its version, adding `-CI-FAIL` or `-CI-SKIP-FAIL` as needed.
+      - The PRELIM has been tagged by step 4 of
+        [Running Tests](#running-tests).
       - Locally, report the failure and stop.
       - Otherwise, contact the author, remove the entry from `active/`, and
         go to step 3.
-   5. If all tests passed (`succeeded` or `skip-as-succeeded`):
-      1. Tag the PRELIM's tip with its version, adding `-CI-SKIP` if needed.
+   5. If all tests passed (`succeeded` or `skip-as-succeeded`), the PRELIM
+      has been tagged by step 4 of [Running Tests](#running-tests). Then:
+      1. Record the ticket as `completed` with `tickets stop done`.
       2. Set the version with `version next-parent [<bump-ver>]`.
-      3. Record the ticket as `completed` with
-         `tickets stop done <version>`.
-      4. Merge. On the server this is one atomic push of the parent and the
+      3. Merge. On the server this is one atomic push of the parent and the
          `UMBRELLA` branch, which also removes the entry from `active/`.
-      5. Tag the merge with the new version, adding `-CI-SKIP` if needed.
-      6. Locally, stop. Otherwise, go to step 1, since the merge may have
+      4. Tag the merge with the new version, adding `-CI-SKIP` if needed.
+      5. Locally, stop. Otherwise, go to step 1, since the merge may have
          released `waiting/` entries.
    6. If some tests could not run (`incomplete`, for example a parse or build
       failure):
@@ -1478,7 +1585,7 @@ $ rwf resume [<ticket-id> [<addendum>]] [--claimant <claimant>]
 $ # back to where you were.
 ```
 
-#### Storing the work
+### Storing the work
 
 `pause` and `abort` never commit the work itself to the issue branch. They
 first commit the stop to the ticket's `claim-history` on the issue branch,
@@ -1522,7 +1629,7 @@ that is never published, but that it does not change the ticket's state.
 successful local pause, the arguments for resuming it are appended to
 `<worktree-git-dir>/rwf/last-paused.txt`.
 
-#### Restoring the work
+### Restoring the work
 
 `resume` and `reclaim` check out the issue branch, still at `B`, and restore
 the stored work exactly as it was:
@@ -1555,7 +1662,7 @@ Without arguments, `resume` resumes the last entry in `last-paused.txt`.
 claimant to match the last claimant; a different claimant uses `rwf reclaim`
 (see [Ticket commands](#ticket-commands)).
 
-#### Guarding a stopped ticket
+### Guarding a stopped ticket
 
 While a `PAUSE-` or `ABORT-` branch exists, the issue branch must not move, or
 the stored work would no longer apply cleanly. RWF installs a Git
@@ -1588,16 +1695,17 @@ Tests can run individually or as a group. An issue branch's test version is
 | --- | --- | --- | --- |
 | `Q` | The round: the times the ticket was completed before it | By `start --reopen` | Never |
 | `R` | Revisions of the implementation after the round's first tested one; test code counts as code | Before testing a changed implementation | To 0 at a round's first version |
-| `S` | Reintegrations of that implementation onto a moved parent | Before testing against a newer parent | To 0 at a round's first version, and when `R` is incremented |
+| `S` | Reintegrations of that implementation onto a moved parent | Before testing against a newer parent | To 0 at a round's first version, and when `R` is incremented; to 1 when `R` is incremented by a PRELIM merge that needed conflict resolution |
 
-A round's first test finds no `issue.<ticket-id>` suffix in
-`.rwf/version.txt`, which still holds the version inherited from the parent, and
-sets `X.Y.Z-issue.P.Q.0.0`. Later tests increment `R` or `S`. `X.Y.Z` always
-comes from the parent: it stays the same under an umbrella, and changes under
-`main` when `main` has moved. Additional tests, unchanged retries and test-log-only
-commits reuse the prepared version without incrementing any counter. A run
-after one that ended `incomplete` reuses its version only if no code changed in
-between; a fix for the `incomplete` run is a changed implementation.
+A branch's version is what `version current` prints (see
+[Version commands](#version-commands)). On an untested issue branch it is
+`X.Y.Z-issue.P.Q.-1.0`, and the first test increments `R` to 0. `X.Y.Z` always
+comes from `version.txt`, which the branch's files inherit from its parent: it
+stays the same under an umbrella and changes under `main` when `main` has
+moved.
+
+When each counter changes is decided by `version for-test` (see step 1 of
+[Running Tests](#running-tests)).
 
 These are the issue branch's own test versions, set when tests start and
 tagged when they finish. Every successful test run is tagged, on the issue
@@ -1634,35 +1742,55 @@ not require repeating tests for the unchanged implementation.
 
 `RepoWorkflow/version` owns the version. `.rwf/version.txt` holds it, one line,
 and is definitive. Every command that changes the version writes
-`.rwf/version.txt` and then runs `.rwf/repo/version-update`, which copies it
-into the repository's own files as appropriate. No command commits; the caller
-does.
+`.rwf/version.txt`, runs `.rwf/repo/version-update`, which copies it into the
+repository's own files as appropriate, and commits the change as its own
+commit with the message `RWF-VERSION`. `version-update` never commits.
 
 | Command | Does |
 | --- | --- |
-| `version current` | Prints `.rwf/version.txt`. |
-| `version set <version>` | Sets the version to `<version>`. Used to align and restore the version around a PRELIM merge. |
-| `version next-revision <ticket-id> <round>` | Without an `issue.<ticket-id>` suffix, sets `X.Y.Z-issue.<ticket-id>.<round>.0.0`, keeping `X.Y.Z`; otherwise `R+1, S=0`. |
-| `version next-reintegration` | `S+1`. |
-| `version next-parent [<bump-ver>]` | Sets the version to the parent's, read from the parent's `.rwf/version.txt`, incremented once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`. |
+| `version current` | Prints the current branch's version. See the steps below the table. |
+| `version align` | Names the new PRELIM and aligns the version with the parent's before the PRELIM merge. See the steps under [Done](#done). |
+| `version for-test` | Prepares the ticket's version for a test. See step 1 of [Running Tests](#running-tests). |
+| `version next-parent [<bump-ver>]` | Copies `version.txt` from the parent's tip, as in step 1.8.1 of `version align`, then increments it once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`, reading the umbrella's version as `version current` does. One `RWF-VERSION` commit. |
+
+`version current` does the following:
+
+1. Take `P` and `Q` from the branch name. On a branch without them, such as
+   `main`, print `version.txt` as is and stop.
+2. If `version.txt` contains `issue.<P>.<Q>.`, take `X.Y.Z`, `R` and `S` from
+   `version.txt`.
+3. Else:
+   1. Take `X.Y.Z` from `version.txt`.
+   2. If on a PRELIM branch, take `R` and `S` from the branch name.
+   3. Else, on an issue branch, use `R=-1, S=0`: the code on that branch has
+      not been tested yet.
+4. Print `X.Y.Z-issue.P.Q.R.S`. The `-1` is never written to `version.txt`.
 
 ### Running Tests
 
-1. If no tests have been run on this code, then:
-   1. If the previous run ended `incomplete` and the code has not changed
-      since, reuse its version.
-   2. Otherwise, increment the version and commit it:
-      `version next-revision <ticket-id> <round>` for a changed
-      implementation, or `version next-reintegration` for a moved parent (see
+1. Execute `version for-test`:
+   1. Take `X.Y.Z`, `P`, `Q`, `R` and `S` from `version current` (see
       [Version commands](#version-commands)).
-
-   Version and test-evidence commits are not code changes, an `incomplete` run
-   does not count as a test run, and a round's first test always counts as
-   changed.
+   2. A PRELIM merge that needed conflict resolution
+      (`git merge-tree --write-tree <merge>^1 <merge>^2` reports a conflict)
+      gets `R+=1, S=1`. Otherwise, a changed or untested implementation gets
+      `R+=1, S=0`. For a previously tested, unchanged implementation on a moved
+      parent, keep `R` and add 1 to the starting `S`. An unchanged retry on the
+      same parent, including after `incomplete`, keeps both counters. A code
+      change is any commit other than an `RWF-VERSION` commit, an
+      `RWF-EVIDENCE` commit, or the PRELIM's merge with the parent. So a
+      revision without an `R.0` version had a conflict that had to be
+      resolved.
+   3. Write the resulting version to `version.txt` and execute `version-update`.
+   4. Commit with the message `RWF-VERSION`, unless no change is detected.
 2. Run the requested tests.
-3. Write the evidence.
-4. Tag the version according to the outcome table under [Done](#done). An
-   `incomplete` run gets no tag.
+3. Write the evidence, and commit it with the message `RWF-EVIDENCE`.
+4. When all of the run's tests, manual ones included, have results, tag the
+   version according to the outcome table under [Done](#done). An
+   `incomplete` run gets no tag. This is the only place a PRELIM is tagged.
+
+That way, the ticket's version in `version.txt` isn't updated unless a test is
+actually run.
 
 ### Merging to Parent
 
@@ -1670,8 +1798,8 @@ This is step 4.5 of [`kickstart`](#kickstart), focused on the merge.
 
 1. Run the tests (see [Running Tests](#running-tests)).
 2. If they all passed, then:
-   1. Set the version to the parent's incremented version with
-      `version next-parent [<bump-ver>]`, and commit it.
-   2. Record the ticket as `completed`.
+   1. Record the ticket as `completed`.
+   2. Set the version to the parent's incremented version with
+      `version next-parent [<bump-ver>]`.
    3. Merge into the parent.
-   4. Tag the merge with the new version.
+   4. Tag the merge with the new version, adding `-CI-SKIP` if needed.
