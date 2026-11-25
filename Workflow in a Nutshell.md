@@ -78,7 +78,7 @@ worktree-local files.
 │       ├── tests-temporary/
 │       ├── MIT-timeout.txt
 │       └── test-results/
-│           └── <id-range>/<issue>.jsonl
+│           └── <id-range>/<test-id>.md
 └── RepoWorkflow
     ├── rwf
     ├── tickets
@@ -134,24 +134,21 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
 | `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
-| `.rwf/ci/test-results/<id-range>/<issue>.jsonl` | Append-only test results, one file per ticket, in ranges of 1,000 issue numbers. |
+| `.rwf/ci/test-results/<id-range>/<test-id>.md` | The latest result of each test for the branch's current code, one file per test, in ranges of 1,000 ticket numbers taken from the test's ID. Earlier results are in Git history. See [Testing](#testing). |
 | `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination. See [Umbrella branches](#umbrella-branches). |
 | `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
 | `RepoWorkflow/version` | The only interface for reading and changing `.rwf/version.txt`. See [Version commands](#version-commands). |
 | `<git-common-dir>/rwf/locks/<parent-key>.lock` | Lock file for local `done` into that parent, shared by all worktrees in the clone. See [Done](#done). |
 | `<worktree-git-dir>/rwf/last-paused.txt` | Line stack of arguments for `rwf resume <ticket-id> [<addendum>]`. Pause appends an entry after successfully checkpointing work. Argumentless resume uses the last entry and removes it only after successful resume. Explicit resume removes its matching entry while preserving the others. |
 
-Each test-result record includes `"source": "<ticket-id>.<round>[-<addendum>]"`, tester
-identity and the information needed to determine which test, source and
-environment it applies to. Copying results preserves their source.
-
-Test-result files are append-only, and divergent copies are merged by a Git
-merge driver rather than ordinary text merging. The result is the records
-both sides share (the common ancestor), then the records the remote side
-appended, then the local side's new records. The remote side's order is never
-changed, and records are never deduplicated by content: two separate runs can
-produce identical records, and both are kept. Like the `tickets.csv` driver,
-it must be registered in each clone (see [Merge drivers](#merge-drivers)).
+Each test-result file starts with the title line
+`# Testing <test-name> on issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, naming
+the test, the implementation that ran it and the version it tested (see
+[Testing](#testing)). A new test version deletes all the files (see
+[Running Tests](#running-tests)), so they only describe the branch's current
+code. They need no merge driver: `version align` copies the parent's files
+before a PRELIM merge, so that merge sees no difference in them, and the
+landing merge only brings in the PRELIM's.
 
 The current ticket is derived from the current RWF branch name (issue or
 PRELIM branch). There is no `current-ticket.txt` or separate persisted
@@ -501,9 +498,19 @@ treat a ticket whose
 newest triple was stopped by `abort` as unclaimed. These are cooperative
 checks to prevent mistakes, not security.
 
-RWF commands map onto these operations: `rwf start`, `resume` and `reclaim`
-use `tickets start`; `pause`, `abort` and `done` use `tickets stop`;
-`umbrella make` uses `add`; `from-tickets` uses `update`.
+RWF commands map onto these operations:
+
+| RWF command | `tickets` operation |
+| --- | --- |
+| `start` | `tickets start start` |
+| `start --reopen` | `tickets start reopen` |
+| `resume` | `tickets start resume` |
+| `reclaim` | `tickets start reclaim` |
+| `pause` | `tickets stop pause` |
+| `abort` | `tickets stop abort` |
+| `done` | `tickets stop done` |
+| `umbrella make` | `tickets add` |
+| `issue … from-tickets` | `tickets update` |
 
 #### Ordering and Merging
 
@@ -538,12 +545,11 @@ the ticket, the offline work cannot be integrated as that ticket's work.
 
 ### Merge Drivers
 
-The ticket files and the test-result files are merged by RWF's own Git merge
-drivers. `rwf init` writes the committed `.gitattributes` entries naming them:
+The ticket files are merged by RWF's own Git merge driver. `rwf init` writes
+the committed `.gitattributes` entry naming it:
 
 ```text
 /.rwf/tickets/*.csv                  merge=rwf-tickets
-/.rwf/ci/test-results/**/*.jsonl     merge=rwf-test-results
 ```
 
 Git takes the command behind a driver name only from local configuration,
@@ -554,9 +560,6 @@ each clone's `.git/config` needs:
 [merge "rwf-tickets"]
 	name = RWF ticket records (per-ticket merge)
 	driver = RepoWorkflow/rwf merge-driver tickets %O %A %B %P
-[merge "rwf-test-results"]
-	name = RWF test results (append-only merge)
-	driver = RepoWorkflow/rwf merge-driver test-results %O %A %B %P
 ```
 
 Git runs the driver from the top of the working tree, wherever the merge was
@@ -568,11 +571,11 @@ exits 0 on success and non-zero on a conflict. `rwf merge-driver` is an
 internal command, not shown in help or completion.
 
 Without the configuration, Git silently falls back to an ordinary text merge.
-So `rwf init bash` registers the drivers, and before any RWF operation that can
+So `rwf init bash` registers the driver, and before any RWF operation that can
 merge (a pull, building a PRELIM, the remote wrapper's push retry), RWF checks
-both entries. If either is missing or differs from what it should be, RWF
-removes only its own `merge.rwf-tickets` and `merge.rwf-test-results` sections
-and adds the correct ones, leaving the rest of the configuration untouched. The
+the entry. If it is missing or differs from what it should be, RWF removes only
+its own `merge.rwf-tickets` section and adds the correct one, leaving the rest
+of the configuration untouched. The
 remote-command wrapper does the same on each CI VM before running a command. A
 plain `git pull` in a clone where RWF has never run is not protected.
 
@@ -758,7 +761,7 @@ complaint.
 ## Done
 
 ```text
-rwf done [--stop-on-fail] [--remote [--poll [<seconds> ...]]]
+rwf done [--stop-on-fail] [--remote [--poll [<interval> ...]]]
 ```
 
 A parent is merged into **either** locally **or** through the server queue,
@@ -841,8 +844,8 @@ first PRELIM, or on the latest PRELIM otherwise:
       `"PRELIM-issue.<P>.<Q>.<R>.<S>[-<addendum>]"` using the values above, for
       example `PRELIM-issue.9.0.2.0`.
    8. If `R != -1`, then:
-      1. Copy `version.txt` from the parent's current tip to the current
-         branch.
+      1. Copy `version.txt` and `.rwf/ci/test-results/` from the parent's
+         current tip to the current branch, replacing the branch's own.
       2. Execute `version-update`.
       3. Commit with the message `RWF-VERSION`, unless no change is detected.
 2. Create the branch with the `PrelimBranch` name, merging with the parent's
@@ -977,7 +980,7 @@ everyone is trusted. Security work is deferred.
 
 If remaining tests done on server show failure, the agent will be contacted by
 email, or the agent can look at the test results using `rwf test results
-issue.<ticket-id> [--remote [--poll [<seconds> ...]]]`.  Without `--remote` it
+issue.<ticket-id> [--remote [--poll [<interval> ...]]]`.  Without `--remote` it
 reports the local test results.  On test failure, just like merge failure, agent
 will edit the latest `PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
 with `rwf push` and then submit `rwf done --remote`.
@@ -1015,15 +1018,15 @@ A ticket authorised by the parent's `merge-authorise.csv` (see step 3 of
 
 After successful integration, retire the ticket's PRELIM branches, delete the
 CMD branches whose source is the ticket's issue or PRELIM branches, and retain
-test evidence in repository history. The CMD branch running the current
-`done --remote` is kept so `rwf remote-status` can still read its result; its
-name is recorded in the parent's `UMBRELLA` branch under `.rwf/cmd-clean/`
-(see [CMD branch cleanup](#cmd-branch-cleanup)). `done --remote` then synchronizes the
-completed ticket with the ticket server. Local `done` does not contact the
-ticket server; the completion is pushed by the next `to-tickets` (see
-[Ticket synchronization](#ticket-synchronization)). Report any unfinished tag
-creation or PRELIM retirement explicitly. Retrying these finishing steps must
-not merge the ticket again.
+test evidence in repository history. The CMD branch running the current `done
+--remote` is kept so `rwf remote-status` can still read its result, and is
+recorded for deletion as per the cleanup rules (see [CMD Branch
+Cleanup](#cmd-branch-cleanup)). `done --remote` then synchronizes the completed
+ticket with the ticket server. Local `done` does not contact the ticket server;
+the completion is pushed by the next `to-tickets` (see [Ticket
+synchronization](#ticket-synchronization)). Report any unfinished tag creation
+or PRELIM retirement explicitly. Retrying these finishing steps must not merge
+the ticket again.
 
 ### Remote Done
 
@@ -1053,10 +1056,9 @@ of that branch is the only record that the ticket is an umbrella. `rwf init`
 creates `UMBRELLA-main`. Both use atomic create-if-absent.
 
 When the umbrella ticket itself completes, its `done` errors if anything remains
-in its queue. Otherwise it deletes the CMD branches listed in its
-`.rwf/cmd-clean/` and then its UMBRELLA branch. `UMBRELLA-main` is never
-deleted, so `cmd-clean` is emptied of entries that are over 30 days old
-everyday.
+in its queue. Otherwise it cleans up its tickets' CMD branches as per the
+cleanup rules (see [CMD Branch Cleanup](#cmd-branch-cleanup)) and then deletes
+its UMBRELLA branch. `UMBRELLA-main` is never deleted.
 
 An UMBRELLA branch whose name contains a placeholder is renamed when the
 placeholder is replaced by a ticket ID, along with the ticket's own branches,
@@ -1186,12 +1188,14 @@ active one, or is no longer waiting on manual tests, it does nothing.
 
 ### CMD Branch Cleanup
 
-`.rwf/cmd-clean/` on the UMBRELLA branch holds one empty file per CMD branch
-whose deletion was deferred, named after the branch. Before an UMBRELLA branch
-is deleted, every branch listed there is deleted. For `UMBRELLA-main`, which
-is never deleted, a daily scheduled CI job deletes listed CMD branches older
-than 30 days, measured from the commit that added the entry, and removes their
-entries.
+`.rwf/cmd-clean/` on an UMBRELLA branch holds one empty file per completed
+ticket of that umbrella, named after the ticket's last CMD branch: the one that
+ran its `done --remote`. `done` deletes the ticket's other CMD branches and
+keeps that one so that `rwf remote-status` can still read its result. The
+UMBRELLA is responsible for deleting it: before an UMBRELLA branch is deleted,
+every branch listed there is deleted. For `UMBRELLA-main`, which is never
+deleted, a daily scheduled CI job deletes listed CMD branches older than 30
+days, measured from the commit that added the entry, and removes their entries.
 
 ## Breaking Down a Ticket
 
@@ -1415,23 +1419,24 @@ A remote command is the local command wrapped. On the CI VM, the wrapper:
    branch. `done --remote` is the only command that behaves differently (see
 [Remote done](#remote-done)).
 
-Remote-capable commands can take `--remote [--poll [<seconds> ...]]` which
+Remote-capable commands can take `--remote [--poll [<interval> ...]]` which
 updates the `.rwf/ci/rwf` file, which triggers a CI action.  The `.rwf/ci/rwf`
 file contains the parameters to `rwf` and adds a `n` item to the `--remote`
-switch.  E.g. `rwf <some-command> --remote [--poll [<seconds> ...]]` will
+switch.  E.g. `rwf <some-command> --remote [--poll [<interval> ...]]` will
 result in `.rwf/ci/rwf` containing `<some-command> --remote n`, where `n` is the
 retry number starting at `0`. `--poll` is client-side and is not recorded.
 
-`--poll` checks immediately and then waits between status checks. Supplied
-seconds are successive delays: `--poll 5 15 60` waits 5 seconds, then 15,
-then repeats 60-second delays until completion. With no numbers, `--poll`
-uses 15-second delays. Without `--poll`, submission returns without waiting.
+`--poll` checks immediately and then waits between status checks. Each
+interval uses the `[[h:]m:]s` format (see [Integration Tests](#integration-tests)).
+Supplied intervals are successive delays: `--poll 5 15 1:00` waits 5 seconds,
+then 15, then repeats 1-minute delays until completion. With no intervals,
+`--poll` uses 15-second delays. Without `--poll`, submission returns without waiting.
 These delays are separate from the manual-test timeout.
 
 The status of a previously submitted command is read without resubmitting it:
 
 ```text
-rwf remote-status [<cmd-number>] [--poll [<seconds> ...]]
+rwf remote-status [<cmd-number>] [--poll [<interval> ...]]
 ```
 
 Without `<cmd-number>`, it reports the most recent command.
@@ -1494,13 +1499,30 @@ newest result for each test decides, so a test recorded as `skip-as-failed`
 runs again on the next attempt. How results decide the outcome and its tag is
 under [Done](#done).
 
-Results are appended to `.rwf/ci/test-results/<id-range>/<issue>.jsonl`. Each
-record holds the originating `source`, the ticket's claimant, the tester's
-identity and machine, the tested source and the relevant test and environment
-information. Remaining tests and outcomes are determined from the catalogues
-and these logs, without a separate pending-results file. AIs are trusted for
-now. `.rwf/ci/testers.txt` describes accepted testers when that policy is
-applied; ticket ownership and test-result attribution remain distinct.
+Each test's result is written to its own file,
+`.rwf/ci/test-results/<id-range>/<test-id>.md`, replacing any earlier result for
+the same code; earlier results stay in Git history (`git log -p` on the file).
+The file's first line is the title `# Testing <test-name> on
+issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, naming the test, the
+implementation that ran it and the version it tested. It then records, one `field: value` per line, only what Git cannot
+supply:
+
+| Field | Contents |
+| --- | --- |
+| `result:` | `succeeded`, `failed`, `skip-as-succeeded` or `skip-as-failed`. |
+| `tester:` | The [claimant](#claimant) who ran the test, which may differ from the commit's author. |
+| `machine:` | The `--machine <info>` given, or the host name. |
+| `environment:` | The OS, OS version and architecture, detected automatically. |
+| `runner:` | `local`, or CI with a link to the run, where its full log is kept. |
+| `duration:` | Optional. How long the test took. |
+| `reason:` | Only for `failed` and `skip-as-…` results: a short failure message, or the test after which `--stop-on-fail` skipped it. |
+
+The tested code is given by the commit that added the file, and the time by
+the commit time. Full logs are not kept in the repository. Remaining tests and
+outcomes are determined from the catalogues and these files, without a
+separate pending-results file. AIs are trusted for now. `.rwf/ci/testers.txt`
+describes accepted testers when that policy is applied; ticket ownership and
+test-result attribution remain distinct.
 
 ### Temporary Tests
 
@@ -1592,7 +1614,8 @@ Remote `done` completes all required automatic tests before emailing the manual
 tester, and only requests manual tests once they have all passed. The queue's
 active PRELIM waits for manual results for the duration configured in
 `.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
-`1:02:30` is 1 hour 2 minutes 30 seconds. On expiry, the PRELIM moves to
+`1:02:30` is 1 hour 2 minutes 30 seconds. Fields aren't limited to their usual
+range, so `3600`, `0:60:0`, `0:59:60` and `1:0:0` all mean one hour. On expiry, the PRELIM moves to
 `timed-out/` so other submissions progress. It stays unmerged until its
 required manual results pass; timeout is not test failure.
 
@@ -1772,14 +1795,12 @@ the umbrella or conflicting with other children. The tests that ran before it
 remain valid, because version preparation only changes version data.
 
 The test results are committed in the repo under
-`.rwf/ci/test-results/<id-range>/<issue>.jsonl`.  The `<id-range>` is to prevent
-overfilling a directory with files causing performance issues and/or failures.
-Each range spans 1,000 issue numbers: `0-999`, `1000-1999`, and so on.
-For example, issue 109 uses `0-999/109.jsonl`.
-
-Each JSONL test-result record contains `"source": "<ticket-id>.<round>[-<addendum>]"`,
-identifying the originating ticket and optional addendum. This remains the
-same when its results are copied or integrated into another branch.
+`.rwf/ci/test-results/<id-range>/<test-id>.md`, one file per test (see
+[Testing](#testing)). The `<id-range>`, taken from the ticket number in the
+test's ID, is to prevent overfilling a directory with files causing performance
+issues and/or failures. Each range spans 1,000 ticket numbers: `0-999`,
+`1000-1999`, and so on. For example, a test `issue.109-<name>` uses
+`0-999/issue.109-<name>.md`.
 
 Tags follow the outcome table under [Done](#done) and are created when testing
 ends: `v<version>-CI-FAIL`, `v<version>-CI-SKIP-FAIL`, `v<version>-CI-SKIP` or
@@ -1802,7 +1823,7 @@ commit with the message `RWF-VERSION`. `version-update` never commits.
 | `version current` | Prints the current branch's version. See the steps below the table. |
 | `version align` | Names the new PRELIM and aligns the version with the parent's before the PRELIM merge. See the steps under [Done](#done). |
 | `version for-test` | Prepares the ticket's version for a test. See step 1 of [Running Tests](#running-tests). |
-| `version next-parent [<bump-ver>]` | Copies `version.txt` from the parent's tip, as in step 1.8.1 of `version align`, then increments it once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`, reading the umbrella's version as `version current` does. One `RWF-VERSION` commit. |
+| `version next-parent [<bump-ver>]` | Copies `version.txt` from the parent's tip, then increments it once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`, reading the umbrella's version as `version current` does. One `RWF-VERSION` commit. |
 
 `version current` does the following:
 
@@ -1833,9 +1854,12 @@ commit with the message `RWF-VERSION`. `version-update` never commits.
       revision without an `R.0` version had a conflict that had to be
       resolved.
    3. Write the resulting version to `version.txt` and execute `version-update`.
+      If the version changed, also delete all of `.rwf/ci/test-results/`:
+      earlier results don't apply to the new version.
    4. Commit with the message `RWF-VERSION`, unless no change is detected.
 2. Run the requested tests.
-3. Write the evidence, and commit it with the message `RWF-EVIDENCE`.
+3. Write each test's result to its own file (see [Testing](#testing)), and
+   commit with the message `RWF-EVIDENCE: issue.<ticket-id>.<round>[-<addendum>]`.
 4. When all of the run's tests, manual ones included, have results, tag the
    version according to the outcome table under [Done](#done). An
    `incomplete` run gets no tag. This is the only place a PRELIM is tagged.
