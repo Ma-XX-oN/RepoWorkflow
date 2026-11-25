@@ -4,45 +4,48 @@ This document is authoritative. Where other RWF documents conflict with it,
 this document wins and the other documents are to be brought into line.
 
 - [Files](#files)
-  - [Branch names](#branch-names)
+  - [Branch Names](#branch-names)
   - [Claimant](#claimant)
-  - [Ticket claims](#ticket-claims)
-  - [Parent identity](#parent-identity)
-  - [Version bump](#version-bump)
-  - [Ticket state](#ticket-state)
-  - [Ticket commands](#ticket-commands)
-  - [Ticket records](#ticket-records)
+  - [Ticket Claims](#ticket-claims)
+  - [Parent Identity](#parent-identity)
+  - [Version Bump](#version-bump)
+  - [Ticket State](#ticket-state)
+  - [Ticket Commands](#ticket-commands)
+  - [Ticket Records](#ticket-records)
     - [Layout](#layout)
     - [Interface](#interface)
-    - [Ordering and merging](#ordering-and-merging)
-  - [Merge drivers](#merge-drivers)
-  - [Ticket synchronization](#ticket-synchronization)
+    - [Ordering and Merging](#ordering-and-merging)
+  - [Merge Drivers](#merge-drivers)
+  - [Ticket Synchronization](#ticket-synchronization)
 - [Initialisation](#initialisation)
-  - [Repository adapter scripts](#repository-adapter-scripts)
+  - [Repository Adapter Scripts](#repository-adapter-scripts)
 - [Typical Workflow](#typical-workflow)
 - [Done](#done)
-  - [Remote done](#remote-done)
-- [Umbrella branches](#umbrella-branches)
-  - [Merge authorisation](#merge-authorisation)
-  - [PRELIM queue](#prelim-queue)
+  - [Done Checks](#done-checks)
+  - [Local and Remote Done](#local-and-remote-done)
+  - [Remote Done](#remote-done)
+- [Umbrella Branches](#umbrella-branches)
+  - [Merge Authorisation](#merge-authorisation)
+  - [PRELIM Queue](#prelim-queue)
   - [`kickstart`](#kickstart)
-  - [CMD branch cleanup](#cmd-branch-cleanup)
-- [Breaking down a ticket](#breaking-down-a-ticket)
-  - [Graph file](#graph-file)
+  - [CMD Branch Cleanup](#cmd-branch-cleanup)
+- [Breaking Down a Ticket](#breaking-down-a-ticket)
+  - [Graph File](#graph-file)
   - [Placeholders](#placeholders)
-  - [Creating the tickets](#creating-the-tickets)
-  - [Breakdown note](#breakdown-note)
+  - [Creating the Tickets](#creating-the-tickets)
+  - [Breakdown Note](#breakdown-note)
+- [Pushing and Pulling](#pushing-and-pulling)
 - [Remote Commands](#remote-commands)
 - [Testing](#testing)
   - [Temporary Tests](#temporary-tests)
   - [Regression Tests](#regression-tests)
   - [Integration Tests](#integration-tests)
 - [Pausing a Ticket](#pausing-a-ticket)
-  - [Storing the work](#storing-the-work)
-  - [Restoring the work](#restoring-the-work)
-  - [Guarding a stopped ticket](#guarding-a-stopped-ticket)
+  - [Storing the Work](#storing-the-work)
+  - [Restoring the Work](#restoring-the-work)
+  - [Guarding a Stopped Ticket](#guarding-a-stopped-ticket)
 - [Tests and Versioning](#tests-and-versioning)
-  - [Version commands](#version-commands)
+  - [Version Commands](#version-commands)
   - [Running Tests](#running-tests)
   - [Merging to Parent](#merging-to-parent)
 
@@ -130,7 +133,7 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/ci/rwf` | Arguments for the RWF command submitted to CI. Exists only on CMD branches. |
 | `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
-| `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour; absent or empty means one hour. Timeout is not test failure. See [Integration Tests](#integration-tests). |
+| `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
 | `.rwf/ci/test-results/<id-range>/<issue>.jsonl` | Append-only test results, one file per ticket, in ranges of 1,000 issue numbers. |
 | `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination. See [Umbrella branches](#umbrella-branches). |
 | `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
@@ -154,7 +157,7 @@ The current ticket is derived from the current RWF branch name (issue or
 PRELIM branch). There is no `current-ticket.txt` or separate persisted
 current-ticket selection.
 
-### Branch names
+### Branch Names
 
 An issue branch is named `issue.<ticket-id>.<round>[-<addendum>]--<title>`, where
 `<title>` is the ticket's title made safe for a branch name: lowercase words
@@ -224,7 +227,7 @@ Claimants are recorded in the ticket's `claim-history` column (see
 `.rwf/repo/owner.txt`, and with each test result. Comparisons, such as whether
 `resume` is run by the same claimant, compare the whole value.
 
-### Ticket claims
+### Ticket Claims
 
 ```text
 rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
@@ -268,7 +271,7 @@ The superseded implementation must stop progressing and must not reach `done`;
 [Umbrella branches](#umbrella-branches)). The optional addendum precedes the
 options.
 
-### Parent identity
+### Parent Identity
 
 `start` creates the issue branch from the current branch. The first commit on
 the new branch is an empty identity commit whose message contains:
@@ -302,7 +305,7 @@ ticket in umbrella `A`, `A` must merge into `B`: `A` must be a descendant of
 subtree can never be satisfied there, and validation reports it so the umbrellas
 can be rearranged or the dependency lifted to the level where they meet.
 
-### Version bump
+### Version Bump
 
 The `bump-ver` column holds `patch`, `minor` or `major`: how the stable version
 is incremented when the ticket merges into `main`. It is only relevant to
@@ -318,7 +321,7 @@ warns loudly about it. `done` stops with an error before doing anything else,
 including before submitting a remote request when invoked as
 `rwf done --remote`.
 
-### Ticket state
+### Ticket State
 
 The `state` column holds one of four values:
 
@@ -351,7 +354,7 @@ represented depends on the tracker; for example, on GitHub:
 | `completed` | Closed as completed |
 | `aborted` | Closed as not planned |
 
-### Ticket commands
+### Ticket Commands
 
 ```text
 rwf start   <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
@@ -415,7 +418,7 @@ its PRELIM and possibly its umbrella have been retired. Further work on it
 starts a new round with `start --reopen` (see [Ticket claims](#ticket-claims)).
 `done` on a completed ticket is an error.
 
-### Ticket records
+### Ticket Records
 
 #### Layout
 
@@ -502,7 +505,7 @@ RWF commands map onto these operations: `rwf start`, `resume` and `reclaim`
 use `tickets start`; `pause`, `abort` and `done` use `tickets stop`;
 `umbrella make` uses `add`; `from-tickets` uses `update`.
 
-#### Ordering and merging
+#### Ordering and Merging
 
 Rows are kept sorted by ticket ID, comparing the dot-separated parts in turn:
 the first part (the ticket number) numerically, and each later part (a
@@ -533,7 +536,7 @@ A claim made offline is provisional. When the worker reconnects, the claim must
 be established against the shared record; if another claimant already holds
 the ticket, the offline work cannot be integrated as that ticket's work.
 
-### Merge drivers
+### Merge Drivers
 
 The ticket files and the test-result files are merged by RWF's own Git merge
 drivers. `rwf init` writes the committed `.gitattributes` entries naming them:
@@ -573,7 +576,7 @@ and adds the correct ones, leaving the rest of the configuration untouched. The
 remote-command wrapper does the same on each CI VM before running a command. A
 plain `git pull` in a clone where RWF has never run is not protected.
 
-### Ticket synchronization
+### Ticket Synchronization
 
 ```text
 rwf issue [<ISSUE>...] to-tickets (compare|replace (all|dependencies|descendants)...) [ticket-dependencies]
@@ -639,7 +642,7 @@ Git or the existing files.
 
 ## Initialisation
 
-### Repository adapter scripts
+### Repository Adapter Scripts
 
 RWF calls repository-owned scripts in `.rwf/repo/` for
 repository/provider-specific work:
@@ -665,7 +668,9 @@ rwf init repo [<host>] [--owner <claimant>] [--change]
 
 where `<host>` is a directory under `RepoWorkflow/repo/`. It copies that
 host's adapters into `.rwf/repo/`, and `--owner` writes the repository owner's
-claimant identity to `.rwf/repo/owner.txt`. On first initialization both are required.
+claimant identity to `.rwf/repo/owner.txt`. On first initialization both are
+required. Without `<host>`, it fails, listing the hosts available under
+`RepoWorkflow/repo/` and pointing to the documentation on adding a host.
 `--owner` alone updates the owner without touching the adapters. Giving a
 host when adapters are already installed fails loudly with instructions to
 add `--change`, which switches to the new host by copying its adapters over
@@ -689,10 +694,12 @@ $
 ```
 
 `<user> <system> <repo-dir>` is the regular bash prompt. `(<git-branch>)` is
-from git's prompt setup.  RWF doesn't have to do anything with those.
+from git's prompt setup.  RWF doesn't have to do anything with those. Note that
+`<repo-dir>` can be any directory within the repo's directory.
 
 The first part initiates the state of the repo in terms of RWF.  That sets up
-the skeleton set of files for the repo.
+the skeleton set of files for the repo. `rwf init` is idempotent: if the RWF
+file skeleton is already set up, it does nothing.
 
 The second part allows calling the rwf command anywhere in the main repo.
 So if `rwf` is called from within `<repo-dir>/some/path`, it'll still call
@@ -732,7 +739,7 @@ $ rwf test regression [particular-test-ids...] # optional.  If not done, will be
 $ rwf test integration [particular-test-ids...] # optional.  If not done, will be done on DONE.
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ git push
+$ rwf push
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf done --remote
@@ -755,7 +762,11 @@ rwf done [--stop-on-fail] [--remote [--poll [<seconds> ...]]]
 ```
 
 A parent is merged into **either** locally **or** through the server queue,
-never both. Agents working on separate machines merge through the server.
+never both: each side checks before it starts, and if both still run, whichever
+publishes its merge first wins (see [Local and Remote Done](#local-and-remote-done)).
+Agents working on separate machines merge through the server.
+
+### Done Checks
 
 Both forms first run these checks:
 
@@ -770,11 +781,20 @@ Both forms first run these checks:
 4. Check that the ticket's dependencies are `completed` in the parent's
    `tickets.csv`.
 
+### Local and Remote Done
+
 **Local `done`** merges directly, bypassing the queue. It refuses if any
 dependency is incomplete, and it refuses if the parent's `UMBRELLA` branch has
 anything in `waiting/`, `queued/`, `active/` or `timed-out/`, because that
 parent is being merged on the server. Otherwise it runs step 4 of the
 [`kickstart` procedure](#kickstart) on its own ticket, as a local run.
+
+Before checking the queue, local `done` fetches the parent's `UMBRELLA` branch
+when it can. Offline, it uses the last fetched copy and warns that the check may
+be out of date. An overlap this check cannot see is still safe: if the server
+merges first, `rwf push` of the local merge is rejected and local `done` must
+rebuild against the new tip; if the local merge is pushed first, the server's
+active entry rebuilds when its own push is rejected.
 
 Local `done` takes an OS file lock on
 `<git-common-dir>/rwf/locks/<parent-key>.lock` before reading the parent's tip,
@@ -804,7 +824,7 @@ first PRELIM, or on the latest PRELIM otherwise:
 
 1. Execute `version align`:
    1. Make sure there are no modifications to tracked files.
-   2. Remember `X`, `Y`, `Z` in the current `version.txt`.
+   2. Remember `X.Y.Z` in the current `version.txt`.
    3. Take `P` and `Q` from the branch name.
    4. If the current branch is an issue branch, then:
       1. If `version.txt` contains `issue.<P>.<Q>.`, then take `R` and `S`
@@ -866,21 +886,26 @@ ver type tag:               SUCCESS
 A longer example, where the umbrella moves and tests fail:
 
 ```text
-ver tag added:     v4-i5.0.0             v4-i5.1.0                  v4-i5.2.0    v4-i5.3.0
-                        ↓                    ↓                           ↓           ↓
-umbrella 5:      u1 -- u2 ----------------- u3 ------------------------ u4 -------- u5
-                  \     \                    \                           \         /
-PRELIM-i9.4.0:     \     \                    \                         p3.1 -- p3.2
-                    \     \                    \                         /        ↑
-PRELIM-i9.2.1:       \     \                   p2.1 -- p2.2 -- p2.3 -- p2.4       |
-                      \     \                  /         ↑               ↑        |
-PRELIM-i9.2.0:         \    p1.1 -- p1.2 -- p1.3         |               |        |
-                        \   /         ↑                  |               |        |
-issue 9:                i1-i4         |                  |               |        |
-                                      |                  |               |        |
-ver txt added:                    v4-i9.2.1          v4-i9.3.0     v4-i9.4.0    v4-i9.4.1
-ver type tag:                        FAIL              no tag        no tag      SUCCESS
-                                                     build fail   MIT timeout
+ver tag added:     v4-i5.0.0             v4-i5.1.0                            v4-i5.2.0    v4-i5.3.0
+                        ↓                    ↓                                     ↓           ↓
+umbrella 5:      u1 -- u2 ----------------- u3 ---------------------------------- u4 -------- u5
+                  \     \                    \                                     \         /
+PRELIM-i9.4.0:     \     \                    \                                   p3.1 -- p3.2
+                    \     \                    \                                   /        ↑
+PRELIM-i9.2.1:       \     \                   p2.1 -- p2.2 ---- p2.3 -- p2.4 -- p2.5       |
+                      \     \                  /        ↑          ↑               ↑        |
+PRELIM-i9.2.0:         \    p1.1 -- p1.2 -- p1.3        |          |               |        |
+                        \   /         ↑                 |          |               |        |
+issue 9:                i1-i4         |                 |          |               |        |
+                                      |                 |          |               |        |
+ver txt added:                    v4-i9.2.1         v4-i9.3.0  v4-i9.3.0     v4-i9.4.0    v4-i9.4.1
+ver type tag:                        FAIL             no tag     no tag        no tag      SUCCESS
+
+ver type tag reason:                 Test             CI run      Build      MIT timeout
+                                   failure            failure    failure      or  build
+                                                                 due  to       failure
+                                                                bad merge     due to CI
+                                                                                setup
 ```
 
 - `i1`–`i4` is the implementation; `i4` passed its tests as `v4-i9.2.0`.
@@ -889,10 +914,11 @@ ver type tag:                        FAIL              no tag        no tag     
 - `p1.3` is the fix.
 - `p2.1` is the next merge with the umbrella, needed only because `u3` was
   added.
-- `p2.2` did not build.
-- `p2.3` is the fix.
-- `p2.4` was tested, but the manual tests timed out. No merge was needed, since
-  nothing was added after `u3`.
+- `p2.2` did not build due to CI execution failure.
+- `p2.3` did not build: a bad merge caused a build failure.
+- `p2.4` is the fix.
+- `p2.5` was tested, but the manual tests timed out or bad CI setup/intermittent
+  failure. No merge was needed, since nothing was added after `u3`.
 - `p3.1` is the next merge with the umbrella, needed only because `u4` was
   added.
 - `p3.2` passed. Before merging into the umbrella, the version is updated to
@@ -941,9 +967,10 @@ any worktree using the parent: a ref update alone does not update that
 worktree's index or files.
 
 If moving to the tip of the parent fails, the agent is signalled by email, so
-that they can pull the repo, fix the merge on the latest
-`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, optionally test it, push
-it and then run `rwf done --remote` to have the remaining tests executed.
+that they can run `rwf pull`, fix the merge on the latest
+`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]` by way of `rwf fix
+<ticket-id> [<addendum>]`, optionally test it, push it with `rwf push` and then
+run `rwf done --remote` to have the remaining tests executed.
 
 Test results are only used for validation when the tester is trusted. For now,
 everyone is trusted. Security work is deferred.
@@ -953,14 +980,14 @@ email, or the agent can look at the test results using `rwf test results
 issue.<ticket-id> [--remote [--poll [<seconds> ...]]]`.  Without `--remote` it
 reports the local test results.  On test failure, just like merge failure, agent
 will edit the latest `PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
-and then submit `rwf done --remote`.
+with `rwf push` and then submit `rwf done --remote`.
 
 `rwf fix <ticket-id> [<addendum>]` makes it easy to come back to the latest
 PRELIM branch. E.g.
 
 ```
 <user> <system> <repo-dir> RWF (<git-branch>)
-$ git pull
+$ rwf pull
 
 <user> <system> <repo-dir> RWF (<git-branch>)
 $ rwf fix <ticket-id> [<addendum>]
@@ -975,16 +1002,16 @@ $ rwf test results  # optionally look at the test results locally.
 $ # do fixes.
 
 <user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
-$ git push
+$ rwf push
 
 <user> <system> <repo-dir> RWF (PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>])
 $ rwf done --remote
 ```
 
-Note that `<repo-dir>` can be any directory within the repo's directory.
-
-An agent authorised to merge into the local parent can use `rwf done` offline
-instead of `git push` followed by `rwf done --remote`.
+A ticket authorised by the parent's `merge-authorise.csv` (see step 3 of
+[Done Checks](#done-checks)) can use local `rwf done`, offline, instead of
+`rwf push` and `rwf done --remote`, provided the parent's queue is empty (see
+[Local and Remote Done](#local-and-remote-done)).
 
 After successful integration, retire the ticket's PRELIM branches, delete the
 CMD branches whose source is the ticket's issue or PRELIM branches, and retain
@@ -998,7 +1025,7 @@ ticket server; the completion is pushed by the next `to-tickets` (see
 creation or PRELIM retirement explicitly. Retrying these finishing steps must
 not merge the ticket again.
 
-### Remote done
+### Remote Done
 
 Remote commands are the local commands wrapped (see
 [Remote Commands](#remote-commands)). `rwf done --remote` is the exception
@@ -1006,13 +1033,14 @@ whose behaviour differs: it goes through the parent's queue rather than
 merging directly, and it notifies through `.rwf/repo/contact`.
 
 When manual tests are needed, `kickstart` contacts the tester and sets up the
-timeout. The tester pulls the PRELIM branch and runs the manual tests with
+timeout. The tester pulls the PRELIM branch with `rwf pull` and runs the manual
+tests with
 `rwf test integration --manual [--tester <claimant>] [--machine <info>]`,
 reports `rwf test succeeded` or `rwf test failed` for each, pushes the results
-and submits `rwf done --remote`, which runs `kickstart` again. This is the only
-reason a further `rwf done --remote` is needed.
+with `rwf push` and submits `rwf done --remote`, which runs `kickstart` again.
+This is the only reason a further `rwf done --remote` is needed.
 
-## Umbrella branches
+## Umbrella Branches
 
 Every merge destination (parent branch) has an orphan branch named
 `UMBRELLA-<parent-key>`. Being an orphan, it shares no history with the
@@ -1024,16 +1052,17 @@ branch (see [Breaking down a ticket](#breaking-down-a-ticket)); the existence
 of that branch is the only record that the ticket is an umbrella. `rwf init`
 creates `UMBRELLA-main`. Both use atomic create-if-absent.
 
-When the umbrella ticket itself completes, its `done` errors if anything
-remains in its queue. Otherwise it deletes the CMD branches listed in its
+When the umbrella ticket itself completes, its `done` errors if anything remains
+in its queue. Otherwise it deletes the CMD branches listed in its
 `.rwf/cmd-clean/` and then its UMBRELLA branch. `UMBRELLA-main` is never
-deleted.
+deleted, so `cmd-clean` is emptied of entries that are over 30 days old
+everyday.
 
 An UMBRELLA branch whose name contains a placeholder is renamed when the
 placeholder is replaced by a ticket ID, along with the ticket's own branches,
 in the same way as for a title change (see [Branch names](#branch-names)).
 
-### Merge authorisation
+### Merge Authorisation
 
 `.rwf/merge-authorise.csv` on the UMBRELLA branch lists which tickets may
 merge into that parent. It is a CSV file with a header row and these columns,
@@ -1047,11 +1076,10 @@ in this order:
 | `claimant` | The [claimant](#claimant) authorised. Blank means whoever is the ticket's current claimant. |
 
 Fields use normal CSV quoting when their contents require it. Each row
-authorises one combination; a ticket may have several rows, for example one
-per authorised claimant or addendum, but the same combination appears only
-once. Rows are sorted by `ticket-id` in the same order as the ticket records
-(see [Ticket records](#ticket-records)), then by `addendum`, then by
-`claimant`. A ticket with no row is not authorised to merge into this parent.
+authorises one ticket, and a ticket appears at most once, so only one
+implementation of it can merge. Rows are sorted by `ticket-id` in the same order as the ticket records
+(see [Ticket records](#ticket-records)). A ticket with no row is not authorised
+to merge into this parent.
 
 `done` checks the ticket's current claimant in `tickets.csv`, not the identity
 of whoever invokes `done`, so a tester submitting `done --remote` after
@@ -1062,7 +1090,7 @@ file and a row with `ticket-id` `812` and `alias` `660.A` in another are
 therefore recognised as the same row, so copies made before and after the
 ticket was created can still be matched.
 
-### PRELIM queue
+### PRELIM Queue
 
 `.rwf/ci/queue/` on the UMBRELLA branch holds one empty file per submitted
 PRELIM:
@@ -1156,7 +1184,7 @@ anyone or setting up a timeout. The "local" branches below are taken by local
 The deferred timeout action runs once. If the PRELIM it names is no longer the
 active one, or is no longer waiting on manual tests, it does nothing.
 
-### CMD branch cleanup
+### CMD Branch Cleanup
 
 `.rwf/cmd-clean/` on the UMBRELLA branch holds one empty file per CMD branch
 whose deletion was deferred, named after the branch. Before an UMBRELLA branch
@@ -1165,7 +1193,7 @@ is never deleted, a daily scheduled CI job deletes listed CMD branches older
 than 30 days, measured from the commit that added the entry, and removes their
 entries.
 
-## Breaking down a ticket
+## Breaking Down a Ticket
 
 ```text
 rwf umbrella make [<filename>|--stdin]
@@ -1251,7 +1279,7 @@ umbrella's tip, which now holds the real dependency, so that run is the real
 integration test. If it fails, nothing has merged and the ticket stays
 `active` for the author to fix.
 
-### Graph file
+### Graph File
 
 ````markdown
 ## Graph
@@ -1309,7 +1337,7 @@ When a placeholder is replaced by a real ticket ID:
 - Its branches (issue, PRELIM and UMBRELLA) are renamed. On the server the new
   names are pushed and the placeholder-named branches are deleted.
 
-### Creating the tickets
+### Creating the Tickets
 
 `umbrella make` and `umbrella edit` verify the whole file: the graph has no
 cycles, every node has a path to the ticket being broken down, every node has
@@ -1332,7 +1360,7 @@ The tickets are created by `to-tickets` (see
 If the tracker is unreachable, the partly converted file stays in place, and
 a later `to-tickets` or `done --remote` resumes it.
 
-### Breakdown note
+### Breakdown Note
 
 The note is appended to the end of the umbrella ticket's description, not
 added as a comment. It contains:
@@ -1343,6 +1371,27 @@ added as a comment. It contains:
   node links to its ticket and shows the full title on hover.
 - A list of the child tickets, one `#<id> - <title>` per line, so that links
   and full titles are available even where the graph cannot link.
+
+## Pushing and Pulling
+
+```text
+rwf push
+rwf pull
+rwf fetch
+```
+
+Nothing is pushed unless told to, so RWF commands work without a connection.
+These commands exchange RWF's state with the server, which plain Git commands
+would miss or handle without RWF's protection:
+
+- `rwf push` pushes the current branch, its parent, the `UMBRELLA-` branch of
+  each, their `v<version>…` tags, and the deletion of the server branches of
+  completed tickets. It never pushes `PAUSE-` or `ABORT-` branches; only
+  `pause --push` and `abort --push` do (see [Pausing a Ticket](#pausing-a-ticket)).
+- `rwf fetch` fetches the same branches and tags.
+- `rwf pull` updates the current branch and its parent from the server, after
+  checking the merge drivers (see [Merge drivers](#merge-drivers)). A plain
+  `git pull` is not protected by that check.
 
 ## Remote Commands
 
@@ -1548,9 +1597,10 @@ active PRELIM waits for manual results for the duration configured in
 required manual results pass; timeout is not test failure.
 
 The minimum timeout is one hour, so that testers aren't sent repeated requests
-and idle VMs aren't started in quick succession. An absent or empty timeout
-file means one hour; a configured value below one hour is rejected. For local
-execution outside CI, `done` returns to the `[MIT A/B]` shell prompt so the
+and idle VMs aren't started in quick succession. A value below one hour is
+invalid. If the timeout file is absent, empty or invalid, RWF warns that the
+timeout is not specified or is invalid and uses the minimum of one hour. For
+local execution outside CI, `done` returns to the `[MIT A/B]` shell prompt so the
 tester can perform and report the manual tests.
 
 ## Pausing a Ticket
@@ -1585,7 +1635,7 @@ $ rwf resume [<ticket-id> [<addendum>]] [--claimant <claimant>]
 $ # back to where you were.
 ```
 
-### Storing the work
+### Storing the Work
 
 `pause` and `abort` never commit the work itself to the issue branch. They
 first commit the stop to the ticket's `claim-history` on the issue branch,
@@ -1629,7 +1679,7 @@ that is never published, but that it does not change the ticket's state.
 successful local pause, the arguments for resuming it are appended to
 `<worktree-git-dir>/rwf/last-paused.txt`.
 
-### Restoring the work
+### Restoring the Work
 
 `resume` and `reclaim` check out the issue branch, still at `B`, and restore
 the stored work exactly as it was:
@@ -1662,7 +1712,7 @@ Without arguments, `resume` resumes the last entry in `last-paused.txt`.
 claimant to match the last claimant; a different claimant uses `rwf reclaim`
 (see [Ticket commands](#ticket-commands)).
 
-### Guarding a stopped ticket
+### Guarding a Stopped Ticket
 
 While a `PAUSE-` or `ABORT-` branch exists, the issue branch must not move, or
 the stored work would no longer apply cleanly. RWF installs a Git
@@ -1689,7 +1739,8 @@ interface; RWF's commands check for the stop branches themselves.
 ## Tests and Versioning
 
 Tests can run individually or as a group. An issue branch's test version is
-`vX.Y.Z-issue.P.Q.R.S`, where `P` is the ticket ID and:
+`vX.Y.Z-issue.P.Q.R.S`, where `X.Y.Z` is the stable version, inherited from the
+parent, `P` is the ticket ID and:
 
 | Counter | Counts | Incremented | Reset |
 | --- | --- | --- | --- |
@@ -1738,7 +1789,7 @@ Version preparation changes version data through `RepoWorkflow/version`; it must
 not change implementation code. Recording completion and creating the tag do
 not require repeating tests for the unchanged implementation.
 
-### Version commands
+### Version Commands
 
 `RepoWorkflow/version` owns the version. `.rwf/version.txt` holds it, one line,
 and is definitive. Every command that changes the version writes
