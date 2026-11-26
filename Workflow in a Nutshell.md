@@ -21,6 +21,7 @@ this document wins and the other documents are to be brought into line.
   - [Repository Adapter Scripts](#repository-adapter-scripts)
   - [Version Update Script](#version-update-script)
   - [CI Adapter](#ci-adapter)
+  - [Contact Adapter](#contact-adapter)
 - [Typical Workflow](#typical-workflow)
 - [Done](#done)
   - [Done Checks](#done-checks)
@@ -69,7 +70,8 @@ worktree-local files.
 │   │   ├── tracker
 │   │   ├── version-update
 │   │   ├── contact
-│   │   └── owner.txt
+│   │   ├── owner.txt
+│   │   └── tracker-users.csv
 │   └── ci/
 │       ├── rwf                      (CMD branches only)
 │       ├── cmd-results.txt          (CMD branches only)
@@ -130,6 +132,7 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/tickets/<id-range>.csv` | Ticket records, one file per range of 1,000 ticket numbers, read and written only through `RepoWorkflow/tickets`. See [Ticket records](#ticket-records) for the layout. In this document, `tickets.csv` means these files collectively. |
 | `.rwf/to-umbrella/<issue-id>.md` | Pending breakdown of a ticket into child tickets. Exists only until all the child tickets have been created. See [Breaking down a ticket](#breaking-down-a-ticket). |
 | `.rwf/repo/*` | Repository adapter scripts and the repository owner. See [Repository adapter scripts](#repository-adapter-scripts). |
+| `.rwf/repo/tracker-users.csv` | Maps each claimant's `<user>` to their tracker handle, for `@` mentions, and marks the account that delegates manual tests. See [Contact Adapter](#contact-adapter). |
 | `.rwf/ci/tests-regression.json` | Catalogue of regression tests, including each ticket's RED/GREEN test. |
 | `.rwf/ci/tests-integration.json` | Catalogue of automatic and manual integration tests. |
 | `.rwf/ci/tests-temporary.json` | Catalogue of temporary development tests. |
@@ -221,7 +224,7 @@ be quoted, for example `--claimant "Adrian Hawryluk;Claude;c1;s1"`.
 
 Where a command names someone else, it takes the same value, for example
 `--tester <claimant>`, `rwf init repo --owner <claimant>` and
-`.rwf/repo/contact <claimant>`.
+`.rwf/repo/contact <ticket-id> <claimant>...`.
 
 Claimants are recorded in the ticket's `claim-history` column (see
 [Ticket records](#ticket-records)), in `merge-authorise.csv`, in
@@ -264,6 +267,18 @@ with instructions to use `start --reopen`.
 If any of the ticket's dependencies are incomplete, `start` and `resume` still
 proceed, but warn that a speculative ticket is being started or resumed and
 list the incomplete dependencies.
+
+If the claimant's `<user>` has no row in `.rwf/repo/tracker-users.csv`, `start`
+still proceeds, but warns, for example:
+
+```text
+No tracker handle for `Adrian Hawryluk`. Add a `<user>,<tracker-handle>,` line to `.rwf/repo/tracker-users.csv`, where `<user>` is `Adrian Hawryluk`.
+```
+
+The value given for `<user>` uses CSV quoting if the name requires it, and the
+trailing comma leaves the `role` column blank (see
+[Contact Adapter](#contact-adapter)). `start` also warns if no row has the
+`tester` role, since requests for manual tests would then reach no tester.
 
 An addendum is an explicitly justified replacement implementation, not an
 ordinary parallel claim or an automatic workaround for an existing claim.
@@ -660,7 +675,7 @@ repository/provider-specific work:
 | `.rwf/repo/ci` | CI setup, run status and delayed execution. See [CI Adapter](#ci-adapter). |
 | `.rwf/repo/tracker` | All ticket-server operations: read, list, create, update and comment on tickets, and synchronize titles, dependencies, `bump-ver` labels and state with `tickets.csv`. Nothing more. The GitHub implementation's limits are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md). |
 | `.rwf/repo/version-update` | Copies the version in `.rwf/version.txt` into the repository's own files, as appropriate for the repository. `.rwf/version.txt` is definitive; a repository that keeps no version in its own files does nothing here. It never commits, never moves `HEAD` or any ref, and leaves nothing changed on failure. Installed from a default Python script (see [Version Update Script](#version-update-script)). See [Version commands](#version-commands). |
-| `.rwf/repo/contact` | `contact <claimant>` delivers the message read from stdin to that claimant, by email or another contact mechanism. `<claimant>` is defined under [Claimant](#claimant). Recipient resolution and delivery belong here. |
+| `.rwf/repo/contact` | `contact <ticket-id> <claimant>...` notifies those claimants about that ticket, with the message read from stdin. See [Contact Adapter](#contact-adapter). |
 | `.rwf/repo/owner.txt` | Not a script: contains the claimant identity of the repository owner, who is contacted for merges into `main`. |
 
 Branch updates need no adapter: a push of a merge result to the parent is
@@ -746,7 +761,51 @@ The `GitHub` adapter's behaviour was confirmed by testing, and the designs
 tried for `GitHub_privateReg` failed; both are recorded in
 [Workflow in a Nutshell - preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md).
 
-References to email below mean notification through `.rwf/repo/contact`.
+### Contact Adapter
+
+```text
+contact <ticket-id> <claimant>...
+```
+
+`.rwf/repo/contact` notifies people through the tracker, so no email address or
+other contact detail is ever stored in the repository, where it could be
+scraped. It posts one comment on the ticket, containing the message read from
+stdin. A placeholder has no ticket on the tracker, so for a placeholder such as
+`746.A.G` the comment goes on the ticket its number starts with, `746`, and
+names `746.A.G`. The comment:
+
+- `@` mentions each recipient's tracker handle, looked up by the claimant's
+  `<user>` in `.rwf/repo/tracker-users.csv`. The tracker then notifies them
+  however each person has chosen, by email or otherwise.
+- states each recipient's full claimant, so an AI reading the ticket can tell
+  from `<agent>`, `<chat-id>` and `<session-id>` whether the message is for
+  it. Only the `<user>` part is mentioned, since an AI has no tracker account.
+- says what happened and what to do next, with a link to the CI run
+  (`ci run-link`).
+
+`.rwf/repo/tracker-users.csv` is a CSV file with a header row and the columns
+`user`, `tracker-user` and `role`, one row per account, sorted by `user`.
+`role` is blank, or `tester` for the account that requests for manual tests
+are sent to. Tracker handles are already public on the tracker.
+
+Mark a single account as `tester`, so that a request pings one handle and
+nobody else. It should be a bot or AI that picks a free tester and passes the
+request on; how it does that is outside RWF. On GitHub such an account is a
+machine account: owned by one person, used only for automated tasks, and,
+since GitHub needs a unique email address per account, signed up with a
+plus address such as `you+rwf-bot@gmail.com`, which still reaches the
+owner's inbox. A project without a bot can mark a single person as `tester`
+instead. Whoever runs the tests reports them with `--tester <claimant>`, so the
+evidence records the real tester, not the delegating account. If no row has the
+`tester` role, the request is still posted on the ticket, without a mention,
+saying that manual tests are needed but no tester is registered, and RWF warns;
+`rwf start` warns earlier. A `<user>` with no row is named in the comment
+without a mention, and RWF warns; `rwf start` warns earlier (see
+[Ticket Claims](#ticket-claims)). A notification that cannot be delivered is
+reported in the CI log and `.rwf/ci/cmd-results.txt`, but never fails the RWF
+step that sent it.
+
+Notification below means a comment through `.rwf/repo/contact`.
 Repository initialization follows:
 
 ```
@@ -1036,8 +1095,8 @@ Never merge first and roll back afterward. Local completion must also respect
 any worktree using the parent: a ref update alone does not update that
 worktree's index or files.
 
-If moving to the tip of the parent fails, the agent is signalled by email, so
-that they can run `rwf pull`, fix the merge on the latest
+If moving to the tip of the parent fails, the agent is notified through
+`contact`, so that they can run `rwf pull`, fix the merge on the latest
 `PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]` by way of `rwf fix
 <ticket-id> [<addendum>]`, optionally test it, push it with `rwf push` and then
 run `rwf done --remote` to have the remaining tests executed.
@@ -1045,12 +1104,13 @@ run `rwf done --remote` to have the remaining tests executed.
 Test results are only used for validation when the tester is trusted. For now,
 everyone is trusted. Security work is deferred.
 
-If remaining tests done on server show failure, the agent will be contacted by
-email, or the agent can look at the test results using `rwf test results
-issue.<ticket-id> [--remote [--poll [<interval> ...]]]`.  Without `--remote` it
-reports the local test results.  On test failure, just like merge failure, agent
-will edit the latest `PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it
-with `rwf push` and then submit `rwf done --remote`.
+If remaining tests done on server show failure, the agent will be notified
+through `contact`, or the agent can look at the test results using `rwf test
+results issue.<ticket-id> [--remote [--poll [<interval> ...]]]`.  Without
+`--remote` it reports the local test results.  On test failure, just like merge
+failure, agent will edit the latest
+`PRELIM-issue.<ticket-id>.<Q>.<R>.<S>[-<addendum>]`, push it with `rwf push` and
+then submit `rwf done --remote`.
 
 `rwf fix <ticket-id> [<addendum>]` makes it easy to come back to the latest
 PRELIM branch. E.g.
@@ -1102,8 +1162,8 @@ Remote commands are the local commands wrapped (see
 whose behaviour differs: it goes through the parent's queue rather than
 merging directly, and it notifies through `.rwf/repo/contact`.
 
-When manual tests are needed, `kickstart` contacts the tester and sets up the
-timeout. The tester pulls the PRELIM branch with `rwf pull` and runs the manual
+When manual tests are needed, `kickstart` notifies the `tester` accounts with
+`contact` (see [Contact Adapter](#contact-adapter)) and sets up the timeout. The tester pulls the PRELIM branch with `rwf pull` and runs the manual
 tests with
 `rwf test integration --manual [--tester <claimant>] [--machine <info>]`,
 reports `rwf test succeeded` or `rwf test failed` for each, pushes the results
@@ -1225,9 +1285,10 @@ anyone or setting up a timeout. The "local" branches below are taken by local
    2. Run the outstanding automatic tests (see [Running Tests](#running-tests)).
    3. If all automatic tests passed and manual tests still need to run:
       - Locally, run the manual tests and stop.
-      - Otherwise, contact the tester, set up a one-time deferred action that
-        runs `kickstart <parent-key> --timed-out <PRELIM>` after the
-        manual-test timeout with `ci delay <parent-key> <PRELIM>` (see
+      - Otherwise, notify the `tester` accounts with `contact` (see
+        [Contact Adapter](#contact-adapter)), set up a one-time deferred
+        action that runs `kickstart <parent-key> --timed-out <PRELIM>` after
+        the manual-test timeout with `ci delay <parent-key> <PRELIM>` (see
         [CI Adapter](#ci-adapter)), and stop.
    4. If any test failed (`failed` or `skip-as-failed`):
       - The PRELIM has been tagged by step 4 of
@@ -1679,8 +1740,9 @@ Counting the tests can be done by:
 $ rwf test integration [--manual|--automatic|particular-test-ids...] --count
 ```
 
-Remote `done` completes all required automatic tests before emailing the manual
-tester, and only requests manual tests once they have all passed. The queue's
+Remote `done` completes all required automatic tests before notifying the
+`tester` accounts (see [Contact Adapter](#contact-adapter)), and only requests
+manual tests once they have all passed. The queue's
 active PRELIM waits for manual results for the duration configured in
 `.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
 `1:02:30` is 1 hour 2 minutes 30 seconds. Fields aren't limited to their usual
