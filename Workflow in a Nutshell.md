@@ -19,6 +19,8 @@ this document wins and the other documents are to be brought into line.
   - [Ticket Synchronization](#ticket-synchronization)
 - [Initialisation](#initialisation)
   - [Repository Adapter Scripts](#repository-adapter-scripts)
+  - [Version Update Script](#version-update-script)
+  - [CI Adapter](#ci-adapter)
 - [Typical Workflow](#typical-workflow)
 - [Done](#done)
   - [Done Checks](#done-checks)
@@ -84,11 +86,13 @@ worktree-local files.
     ├── tickets
     ├── version
     └── repo/
-        └── GitHub/
-            ├── ci
-            ├── tracker
-            ├── version-update
-            └── contact
+        ├── GitHub/
+        │   ├── ci
+        │   ├── tracker
+        │   ├── version-update
+        │   └── contact
+        └── GitHub_privateReg/
+            └── ci
 
 UMBRELLA-<parent-key>             (orphan branch, one per merge destination)
 └── .rwf/
@@ -564,7 +568,8 @@ each clone's `.git/config` needs:
 
 Git runs the driver from the top of the working tree, wherever the merge was
 started, so the relative command resolves to the clone's own pinned
-RepoWorkflow. `%O`, `%A` and `%B` are temporary files holding the common
+RepoWorkflow; linked worktrees share the clone's configuration (see
+[preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#git-merge-driver-working-directory-and-shared-configuration)). `%O`, `%A` and `%B` are temporary files holding the common
 ancestor's, our and their versions; the driver writes the merged result into
 `%A`. `%P` is the file's path in the repository, used in messages. The driver
 exits 0 on success and non-zero on a conflict. `rwf merge-driver` is an
@@ -652,9 +657,9 @@ repository/provider-specific work:
 
 | Script | Responsibility |
 | --- | --- |
-| `.rwf/repo/ci` | CI execution, runner/environment setup, result/artifact transport and CI run status. See [PUBLIC_WORKFLOW.md](PUBLIC_WORKFLOW.md#repo-ci). |
+| `.rwf/repo/ci` | CI setup, run status and delayed execution. See [CI Adapter](#ci-adapter). |
 | `.rwf/repo/tracker` | All ticket-server operations: read, list, create, update and comment on tickets, and synchronize titles, dependencies, `bump-ver` labels and state with `tickets.csv`. Nothing more. The GitHub implementation's limits are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md). |
-| `.rwf/repo/version-update` | Copies the version in `.rwf/version.txt` into the repository's own files, as appropriate for the repository. `.rwf/version.txt` is definitive; a repository that keeps no version in its own files does nothing here. It never commits, never moves `HEAD` or any ref, and leaves nothing changed on failure. See [Version commands](#version-commands). |
+| `.rwf/repo/version-update` | Copies the version in `.rwf/version.txt` into the repository's own files, as appropriate for the repository. `.rwf/version.txt` is definitive; a repository that keeps no version in its own files does nothing here. It never commits, never moves `HEAD` or any ref, and leaves nothing changed on failure. Installed from a default Python script (see [Version Update Script](#version-update-script)). See [Version commands](#version-commands). |
 | `.rwf/repo/contact` | `contact <claimant>` delivers the message read from stdin to that claimant, by email or another contact mechanism. `<claimant>` is defined under [Claimant](#claimant). Recipient resolution and delivery belong here. |
 | `.rwf/repo/owner.txt` | Not a script: contains the claimant identity of the repository owner, who is contacted for merges into `main`. |
 
@@ -662,22 +667,84 @@ Branch updates need no adapter: a push of a merge result to the parent is
 rejected by Git unless it fast-forwards the parent's current tip.
 
 RepoWorkflow ships example adapters for each supported host under
-`RepoWorkflow/repo/<host>/`, for example `RepoWorkflow/repo/GitHub/`. They are
-installed with:
+`RepoWorkflow/repo/<host>/`. For GitHub there are two:
+
+| Host | For | Delayed execution (`ci delay`) |
+| --- | --- | --- |
+| `GitHub` | Public repositories, and private ones on GitHub Enterprise | An environment wait timer, which is not billed |
+| `GitHub_privateReg` | Private repositories on GitHub Free, Pro or Team, where wait timers are unavailable | To be decided (see [preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#github-one-shot-scheduled-workflow-committed-by-ci)) |
+
+`GitHub_privateReg` holds only its own `ci`; the other adapters come from
+`GitHub`. The user picks the host; RWF does not detect the repository's plan.
+Adapters are installed with:
 
 ```text
-rwf init repo [<host>] [--owner <claimant>] [--change]
+rwf init repo [--owner <claimant>] [--edit-version-update] [<host> [--change] [--ci|--tracker|--contact]...]...
 ```
 
-where `<host>` is a directory under `RepoWorkflow/repo/`. It copies that
-host's adapters into `.rwf/repo/`, and `--owner` writes the repository owner's
-claimant identity to `.rwf/repo/owner.txt`. On first initialization both are
-required. Without `<host>`, it fails, listing the hosts available under
-`RepoWorkflow/repo/` and pointing to the documentation on adding a host.
-`--owner` alone updates the owner without touching the adapters. Giving a
-host when adapters are already installed fails loudly with instructions to
-add `--change`, which switches to the new host by copying its adapters over
-the existing ones.
+where each `<host>` is a directory under `RepoWorkflow/repo/`, and:
+
+- `--ci`, `--tracker` and `--contact` after a host take only those adapters
+  from it; a host with none of them supplies all its adapters. For example,
+  `rwf init repo GitHub GitHub_privateReg --ci` takes the tracker and contact
+  adapters from `GitHub` and the CI adapter from `GitHub_privateReg`.
+- `--change` applies to the host before it. Giving a host for adapters that are
+  already installed fails loudly with instructions to add `--change`, which
+  replaces just those adapters.
+- `--owner` writes the repository owner's claimant identity to
+  `.rwf/repo/owner.txt`. `--owner` alone updates the owner without touching the
+  adapters.
+- `--edit-version-update` opens `.rwf/repo/version-update` in the editor (see
+  [Version Update Script](#version-update-script)).
+
+On first initialization a host and `--owner` are both required. Without a host,
+it fails, listing the hosts available under `RepoWorkflow/repo/` and pointing
+to the documentation on adding a host.
+
+### Version Update Script
+
+`.rwf/repo/version-update` is specific to each repository, not to a host. On
+first initialization, `rwf init repo` installs this default Python script, and
+`--edit-version-update` opens it later:
+
+```python
+#!/usr/bin/env python3
+"""Copy the version in .rwf/version.txt into this repository's own files.
+
+RWF runs this after every version change. Write apply() to update whatever
+files hold the version (package.json, a source constant, ...). Do not commit:
+RWF commits the change. On failure, leave every file unchanged and exit non-zero.
+
+ver is a dict:
+  ver['ver']                        the whole version, e.g. '4.1.0-issue.9.0.2.1'
+  ver['X'], ver['Y'], ver['Z']      the stable version, as ints
+  ver['P'], ver['Q'], ver['R'], ver['S']
+                                    the issue part, as ints; None on a stable
+                                    version such as '4.1.0'
+"""
+
+def apply(ver):
+  pass  # Example: replace the version string in a file with ver['ver'].
+```
+
+The rest of the script reads `version.txt`, builds the dict and calls
+`apply()`; a repository only writes `apply()`.
+
+### CI Adapter
+
+`.rwf/repo/ci` provides:
+
+| Command | What it does | `GitHub` | `GitHub_privateReg` |
+| --- | --- | --- | --- |
+| `ci install` | Writes the host's CI configuration. Run by `rwf init repo`. | A workflow that runs the remote wrapper when a CMD branch is pushed; `kickstart` under concurrency group `rwf-merge-<parent-key>`; the daily CMD cleanup; a timeout workflow; and an environment whose wait timer is the `MIT-timeout.txt` value | The same, without the environment |
+| `ci status <CMD-branch>` | Prints the run's state (queued, running, succeeded or failed) and its link. Used by `rwf remote-status` and `--poll`. | Workflow-runs API | Same |
+| `ci run-link` | Inside a CI run, prints that run's link, for the test evidence's `runner:` field. | From the run's environment variables | Same |
+| `ci delay <parent-key> <PRELIM>` | Arranges for `rwf umbrella kickstart <parent-key> --timed-out <PRELIM>` to run once after the manual-test timeout. Used by step 4.3 of [`kickstart`](#kickstart). | Dispatches the timeout workflow with those two inputs; its job waits out the environment's wait timer, then runs `kickstart` | To be decided |
+| `ci cancel <parent-key> <PRELIM>` | Cancels that pending run. Used by steps 2.1 and 2.2 of [`kickstart`](#kickstart). | Cancels the waiting run | To be decided |
+
+The `GitHub` adapter's behaviour was confirmed by testing, and the designs
+tried for `GitHub_privateReg` failed; both are recorded in
+[Workflow in a Nutshell - preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md).
 
 References to email below mean notification through `.rwf/repo/contact`.
 Repository initialization follows:
@@ -1143,11 +1210,12 @@ anyone or setting up a timeout. The "local" branches below are taken by local
    `completed` in the parent's `tickets.csv` to `queued/`.
 2. If `active/` is not empty and the active PRELIM is waiting on manual
    tests:
-   1. If its manual results are complete, cancel its timeout action and
-      continue. With `~stop-on-fail`, a recorded `failed` counts as complete.
+   1. If its manual results are complete, cancel its timeout action with
+      `ci cancel <parent-key> <PRELIM>` and continue. With `~stop-on-fail`, a
+      recorded `failed` counts as complete.
    2. Otherwise, if this run was invoked with `--timed-out` naming the active
       PRELIM, move it from `active/` to `timed-out/` and cancel its timeout
-      action.
+      action with `ci cancel <parent-key> <PRELIM>`.
    3. Otherwise, stop.
 3. If `active/` is empty and `queued/` is not, move a randomly selected entry
    from `queued/` to `active/`.
@@ -1159,7 +1227,8 @@ anyone or setting up a timeout. The "local" branches below are taken by local
       - Locally, run the manual tests and stop.
       - Otherwise, contact the tester, set up a one-time deferred action that
         runs `kickstart <parent-key> --timed-out <PRELIM>` after the
-        manual-test timeout, and stop.
+        manual-test timeout with `ci delay <parent-key> <PRELIM>` (see
+        [CI Adapter](#ci-adapter)), and stop.
    4. If any test failed (`failed` or `skip-as-failed`):
       - The PRELIM has been tagged by step 4 of
         [Running Tests](#running-tests).
@@ -1844,7 +1913,8 @@ commit with the message `RWF-VERSION`. `version-update` never commits.
    1. Take `X.Y.Z`, `P`, `Q`, `R` and `S` from `version current` (see
       [Version commands](#version-commands)).
    2. A PRELIM merge that needed conflict resolution
-      (`git merge-tree --write-tree <merge>^1 <merge>^2` reports a conflict)
+      (`git merge-tree --write-tree <merge>^1 <merge>^2` reports a conflict;
+      see [preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#git-recomputing-a-merges-conflicts-with-merge-tree))
       gets `R+=1, S=1`. Otherwise, a changed or untested implementation gets
       `R+=1, S=0`. For a previously tested, unchanged implementation on a moved
       parent, keep `R` and add 1 to the starting `S`. An unchanged retry on the
