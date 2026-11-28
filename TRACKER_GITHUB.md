@@ -1,20 +1,19 @@
 # GitHub tracker adapter: limits and batching
 
 Status: implementation notes for the GitHub implementation of
-`.rwf/repo/tracker`. The limits below were measured on 2026-11-19 against
-`Ma-XX-oN/Disposable-001` using a personal `gh` login. GitHub can change them
-without notice, so the adapter must still handle rejections at runtime.
+`.rwf/repo/tracker`. The measurements behind these rules, with the scripts and
+their output, are in
+[Workflow in a Nutshell - preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#github-tracker-api-batching-and-limits).
+GitHub can change its limits without notice, so the adapter must still handle
+rejections at runtime.
 
 ## Use GraphQL and batch requests
 
 Use GitHub's GraphQL API rather than one REST call per ticket. One GraphQL
 request can carry many operations, each under its own alias, so a batch costs
-one connection and one round trip instead of one per ticket. This removes most
-of the per-call overhead.
-
-| Operation | One request per ticket | One batched GraphQL request |
-| --- | --- | --- |
-| Read 20 ticket descriptions | 8.92 s (0.45 s each) | 0.64 s |
+one connection and one round trip instead of one per ticket. Reading 20
+tickets this way took 0.64 s, against 8.92 s one at a time (see the
+[measurements](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#reading-20-ticket-descriptions)).
 
 Writes are batched the same way, for example several aliased `createIssue`,
 `addBlockedBy` or `addComment` mutations in one request:
@@ -38,9 +37,11 @@ own processing time.
 
 | Limit | Value | Evidence |
 | --- | --- | --- |
-| Per-request time | About 10 s; GitHub stops the request after that | A 90-issue `createIssue` request was cut off after 39 issues (~8.3 s): "Resource limits for this query exceeded". 30 `addComment` mutations took 8.8–9.0 s. |
-| Created content per minute | 80 items, counted per item, not per request | Three back-to-back requests of 30 `addComment` mutations: exactly 80 succeeded within ~24 s, then the rest failed with "was submitted too quickly". |
-| Hourly points | 5,000 per hour for a personal login | Each request above cost 1 point, regardless of how many mutations it held. |
+| Per-request time | About 10 s; GitHub stops the request after that | [Creating 90 tickets in one request](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#creating-90-tickets-in-one-request) |
+| Created content per minute | 80 items, counted per item, not per request. Only created content counts (tickets, comments); edits, dependency links and closing or reopening don't | [Three back-to-back batches of 30 comments](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#three-back-to-back-batches-of-30-comments), [What counts toward the 80 a minute](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#what-counts-toward-the-80-a-minute) |
+| Created content per hour | 500, assumed to be counted per item like the per-minute limit | GitHub's documentation; not measured |
+| Hourly points | 5,000 per hour for a personal login; each request cost 1 point, however many mutations it held | The `X-Ratelimit-Used` headers in the same tests |
+| Write time | Creating takes about 0.2–0.3 s per item, editing about 0.5 s, closing or reopening about 0.68 s | [What counts toward the 80 a minute](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#what-counts-toward-the-80-a-minute) |
 
 GitHub's documented limits also apply: at most 100 items per page of a list,
 at most 500,000 nodes per request, at most 100 concurrent requests, and at most
@@ -49,12 +50,19 @@ mutations costs 5).
 
 ## Adapter rules
 
-- Send at most about 20 writes per request, to stay well clear of the
-  per-request time limit. A timed-out request also costs extra points for the
-  next hour.
-- Create at most about 70 items per rolling minute across all requests
-  (issues, comments and any other created content), below the hard limit of
-  80. That is roughly three batches of 20, then a wait.
+- Send at most about 20 creating writes (tickets, comments) per request, and at
+  most about 10 edits, closes or reopens, to stay well clear of the per-request
+  time limit. A timed-out request loses its response although its changes may
+  have been made, so check the tickets' state before retrying it; it also costs
+  extra points for the next hour.
+- Create at most about 70 items per rolling minute and about 450 per rolling
+  hour across all requests (tickets, comments and any other created content),
+  below the limits of 80 and 500. Edits, dependency links and state changes
+  don't count toward either.
+- When a limit is reached, stop cleanly, report what was done, and leave the
+  rest for a later run: ticket creation resumes from the breakdown file's
+  "creation attempted" marks, and comment posting skips comments already on
+  the ticket.
 - Wait at least 1 second between write requests, as GitHub recommends for bulk
   writes.
 - Read up to 100 tickets per request. Reads need no pacing.
@@ -74,18 +82,27 @@ Limits are charged to the credential making the request:
 | --- | --- | --- |
 | Personal login or token | That user account, across all repositories | 5,000 |
 | GitHub App installation | That installation | 5,000, up to 12,500 for larger organizations |
-| Actions `GITHUB_TOKEN` (CI) | The repository | 1,000 |
+| Actions `GITHUB_TOKEN` (CI) | The repository | 1,000 documented; 5,000 reported by a run on `Disposable-001`. Assume 1,000 |
 
 The created-content limit also counts actions the same user takes in the
-GitHub web interface. A large local sync can therefore briefly block the
-user's own GitHub activity; in CI, content is attributed to the
-`github-actions` bot instead.
+GitHub web interface, across all their repositories. A large local sync can
+therefore block the user's own GitHub activity for up to an hour.
+
+In CI, content is posted as `github-actions[bot]`, which has its own 80 a
+minute, separate from the user's: 50 comments from each, posted at the same
+moment, were all accepted. Running large syncs in CI (`--remote`) therefore
+leaves the user's own allowance alone. Because CI's comments carry no person's
+name, RWF states the full claimant in the comment text (see the
+[Contact Adapter](Workflow_in_a_Nutshell.md#contact-adapter)). The evidence is
+in [Content Limits for Changes and for CI](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#github-content-limits-for-changes-and-for-ci).
 
 ## Not yet measured
 
-- Whether `addBlockedBy`, body edits or closing and reopening issues count
-  toward the 80-per-minute created-content limit.
-- How the limits behave for the Actions `GITHUB_TOKEN`.
+- Whether the 500-an-hour limit counts per item or per request.
+- Whether the bot's content allowance is per repository or shared across
+  repositories.
+- Why a CI run reported 5,000 points an hour where the documentation gives
+  1,000.
 
 ## Sources
 

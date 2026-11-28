@@ -3,6 +3,11 @@
 This document is authoritative. Where other RWF documents conflict with it,
 this document wins and the other documents are to be brought into line.
 
+Throughout, `<ticket-id>` is a ticket's ID: either its number on the ticket
+server, such as `660`, or a placeholder for a ticket that is not on the server,
+such as `660.A` (see [Placeholders](#placeholders)). Where only one kind is
+meant, the text says so.
+
 - [Files](#files)
   - [Branch Names](#branch-names)
   - [Claimant](#claimant)
@@ -63,8 +68,10 @@ worktree-local files.
 │   ├── version.txt
 │   ├── tickets/
 │   │   └── <id-range>.csv
-│   ├── to-umbrella/
-│   │   └── <issue-id>.md
+│   ├── umbrellas/
+│   │   ├── <ticket-id>.md
+│   │   └── to-tickets/
+│   │       └── <ticket-id>.md
 │   ├── repo/
 │   │   ├── ci
 │   │   ├── tracker
@@ -74,6 +81,7 @@ worktree-local files.
 │   │   └── tracker-users.csv
 │   └── ci/
 │       ├── rwf                      (CMD branches only)
+│       ├── stdin                    (CMD branches only)
 │       ├── cmd-results.txt          (CMD branches only)
 │       ├── testers.txt
 │       ├── tests-regression.json
@@ -130,7 +138,8 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | --- | --- |
 | `.rwf/version.txt` | The definitive repository version, one line, read and written only through `RepoWorkflow/version`. See [Version commands](#version-commands). |
 | `.rwf/tickets/<id-range>.csv` | Ticket records, one file per range of 1,000 ticket numbers, read and written only through `RepoWorkflow/tickets`. See [Ticket records](#ticket-records) for the layout. In this document, `tickets.csv` means these files collectively. |
-| `.rwf/to-umbrella/<issue-id>.md` | Pending breakdown of a ticket into child tickets. Exists only until all the child tickets have been created. See [Breaking down a ticket](#breaking-down-a-ticket). |
+| `.rwf/umbrellas/<ticket-id>.md` | Breakdown of a ticket into child tickets. Kept for as long as any of its placeholders remains; placeholders may be permanent. See [Breaking down a ticket](#breaking-down-a-ticket). |
+| `.rwf/umbrellas/to-tickets/<ticket-id>.md` | A breakdown file whose conversion into tickets is pending; finished by a later `to-tickets` or `done --remote`. See [Creating the tickets](#creating-the-tickets). |
 | `.rwf/repo/*` | Repository adapter scripts and the repository owner. See [Repository adapter scripts](#repository-adapter-scripts). |
 | `.rwf/repo/tracker-users.csv` | Maps each claimant's `<user>` to their tracker handle, for `@` mentions, and marks the account that delegates manual tests. See [Contact Adapter](#contact-adapter). |
 | `.rwf/ci/tests-regression.json` | Catalogue of regression tests, including each ticket's RED/GREEN test. |
@@ -138,6 +147,7 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/ci/tests-temporary.json` | Catalogue of temporary development tests. |
 | `.rwf/ci/tests-temporary/` | Temporary test files. Regression and integration test sources stay wherever the repository's test harness expects them. |
 | `.rwf/ci/rwf` | Arguments for the RWF command submitted to CI. Exists only on CMD branches. |
+| `.rwf/ci/stdin` | Standard input for that CI command, if it has any. Exists only on CMD branches. See [Remote Commands](#remote-commands). |
 | `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
 | `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
@@ -177,8 +187,10 @@ first round of ticket 9 is `issue.9.0` and of placeholder `660.A` is
 
 RWF identifies a branch only by its stable key; the title is there for people
 reading branch lists. When the ticket's title changes, the branch is renamed
-to the new title: locally with `git branch -m`, and on the server through the
-Git host's branch-rename operation. Renaming changes no commit.
+to the new title: locally with `git branch -m`, and on the server by the next
+`rwf push`, in one atomic push that creates the new name and deletes the old
+(see [Pushing and Pulling](#pushing-and-pulling)). This is plain Git, so it
+needs no adapter and works on any host. Renaming changes no commit.
 
 Everything that refers to a branch uses its stable key, never the full name:
 identity commits, `UMBRELLA-<parent-key>`, `CMD-<cmd-number>-<source-key>`, `PAUSE-<issue-key>`
@@ -336,6 +348,12 @@ For a ticket whose parent is `main`, a blank `bump-ver` is an error. `start`
 warns loudly about it. `done` stops with an error before doing anything else,
 including before submitting a remote request when invoked as
 `rwf done --remote`.
+
+The one exception is a reopened ticket whose parent is now `main`, for example
+because its umbrella has been retired (see [Ticket Claims](#ticket-claims)). A
+blank `bump-ver` is then treated as `patch`, with a warning, since a reopen
+fixes or finishes work that has already shipped. A `bump-ver` label set on the
+ticket server still overrides it.
 
 ### Ticket State
 
@@ -584,7 +602,7 @@ each clone's `.git/config` needs:
 Git runs the driver from the top of the working tree, wherever the merge was
 started, so the relative command resolves to the clone's own pinned
 RepoWorkflow; linked worktrees share the clone's configuration (see
-[preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#git-merge-driver-working-directory-and-shared-configuration)). `%O`, `%A` and `%B` are temporary files holding the common
+[preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#git-merge-driver-working-directory-and-shared-configuration)). `%O`, `%A` and `%B` are temporary files holding the common
 ancestor's, our and their versions; the driver writes the merged result into
 `%A`. `%P` is the file's path in the repository, used in messages. The driver
 exits 0 on success and non-zero on a conflict. `rwf merge-driver` is an
@@ -602,32 +620,44 @@ plain `git pull` in a clone where RWF has never run is not protected.
 ### Ticket Synchronization
 
 ```text
-rwf issue [<ISSUE>...] to-tickets (compare|replace (all|dependencies|descendants)...) [ticket-dependencies]
-rwf issue [<ISSUE>...] from-tickets (compare|replace) [ticket-dependencies] [--override]
+rwf issue [<ticket-id>...] to-tickets (compare|replace (all|dependencies|placeholders)...) [--depth <depth>] [ticket-dependencies]
+rwf issue [<ticket-id>...] from-tickets (compare|replace) [ticket-dependencies] [--override]
 ```
 
 `to-tickets` pushes `tickets.csv` to the ticket server and `from-tickets`
 pulls from it, both through `.rwf/repo/tracker`. `compare` shows the
-differences, including placeholder tickets that would be created, and changes
-nothing; `replace` applies them.
+differences, including placeholders that would be converted into tickets, and
+changes nothing; `replace` applies them.
 
-- `to-tickets` pushes state and dependency links, and creates the tickets for
-  placeholder descendants, including their titles, descriptions and
-  dependencies. `replace all` does everything; `replace dependencies` and
-  `replace descendants` limit it to dependency links or to creating
-  descendants. It never pushes titles or `bump-ver`; the server is
-  authoritative for both.
+- `to-tickets` pushes the named tickets' state, dependency links and
+  RWF-START and RWF-STOP comments, and converts placeholders into tickets on
+  the server, with their titles, descriptions and dependencies.
+  `replace all` does everything; `replace dependencies` limits it to
+  dependency links and `replace placeholders` to converting placeholders. It
+  never pushes titles or `bump-ver`; the server is authoritative for both.
+  Dependency links are only pushed between tickets that are on the server; a
+  link to or from a placeholder stays in `tickets.csv`.
 - `from-tickets` pulls titles, dependencies, `bump-ver` and state, through
   `tickets update`. A change to a claimed ticket is reported and rejected
   unless `--override` is given from the claimant's branch. A title change
   renames the ticket's branches (see [Branch names](#branch-names)).
 
-`<ISSUE>...` is one or more real ticket IDs; placeholders are not accepted.
-Without `<ISSUE>`, the nearest ticket at or above the current one that has a
-real ID is used: in `660.A` or `660.A.B` that is 660. Syncing a ticket always
-creates all of its placeholder descendants. `ticket-dependencies` also
-includes every ticket the named tickets depend on, through every level, for
-example the whole breakdown under an umbrella.
+For `to-tickets`, each `<ticket-id>` may be a ticket number or a placeholder;
+without one, the current ticket is used. `--depth` is how many levels of
+placeholders below each named ticket are converted: by default 1 for a ticket
+number (its direct placeholder children) and 0 for a placeholder (only that
+placeholder). Placeholders deeper than that, and any never converted, stay
+placeholders, which may be permanent (see [Placeholders](#placeholders)). A
+converted placeholder becomes a ticket under its nearest ancestor on the
+server, even if its own parent is still a placeholder.
+
+For `from-tickets`, each `<ticket-id>` must be a ticket number, since a
+placeholder has nothing on the server to pull; without one, the nearest ticket
+at or above the current one that has a number is used: for `660.A` or
+`660.A.B` that is 660.
+
+`ticket-dependencies` also includes every ticket the named tickets depend on,
+through every level, for example the whole breakdown under an umbrella.
 
 When `to-tickets` pushes the `active` state, it assigns the ticket to the
 account running the push. It also posts one comment for every start and stop
@@ -687,7 +717,7 @@ RepoWorkflow ships example adapters for each supported host under
 | Host | For | Delayed execution (`ci delay`) |
 | --- | --- | --- |
 | `GitHub` | Public repositories, and private ones on GitHub Enterprise | An environment wait timer, which is not billed |
-| `GitHub_privateReg` | Private repositories on GitHub Free, Pro or Team, where wait timers are unavailable | To be decided (see [preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#github-one-shot-scheduled-workflow-committed-by-ci)) |
+| `GitHub_privateReg` | Private repositories on GitHub Free, Pro or Team, where wait timers are unavailable | To be decided (see [preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#github-one-shot-scheduled-workflow-committed-by-ci)) |
 
 `GitHub_privateReg` holds only its own `ci`; the other adapters come from
 `GitHub`. The user picks the host; RWF does not detect the repository's plan.
@@ -759,7 +789,7 @@ The rest of the script reads `version.txt`, builds the dict and calls
 
 The `GitHub` adapter's behaviour was confirmed by testing, and the designs
 tried for `GitHub_privateReg` failed; both are recorded in
-[Workflow in a Nutshell - preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md).
+[Workflow in a Nutshell - preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md).
 
 ### Contact Adapter
 
@@ -1330,23 +1360,33 @@ days, measured from the commit that added the entry, and removes their entries.
 ## Breaking Down a Ticket
 
 ```text
-rwf umbrella make [<filename>|--stdin]
-rwf umbrella edit [<issue-id>]
+rwf umbrella make
+rwf umbrella edit [<ticket-id>]
+rwf umbrella view [<ticket-id>]
+rwf umbrella list [<ticket-id>] [--depth <depth>]
 ```
+
+`<ticket-id>` is the umbrella's ticket ID, a ticket number or a placeholder,
+and defaults to the current ticket.
 
 `umbrella make` converts the current ticket into an umbrella by creating its
 UMBRELLA branch, and breaks it down into child tickets described by a graph
 file. It only changes files: it writes the graph file to
-`.rwf/to-umbrella/<issue-id>.md`, adds each child to `tickets.csv` and to the
+`.rwf/umbrellas/<ticket-id>.md`, adds each child to `tickets.csv` and to the
 new UMBRELLA branch's `merge-authorise.csv` under its placeholder ID, and
-commits. The tickets themselves are created on the ticket server later by
-`to-tickets` (see [Creating the tickets](#creating-the-tickets)).
+commits. Children are only converted into tickets on the ticket server when
+`to-tickets` is asked to (see [Creating the tickets](#creating-the-tickets));
+any that never are stay placeholders.
 
 Like `git commit`, it builds the file from two templates:
 
-- With `<filename>` or `--stdin`, that input followed by the instructions
-  template is written to `.rwf/to-umbrella/<issue-id>.md`.
-- With neither, the graph template followed by the instructions template is
+- If standard input is redirected, for example `rwf umbrella make < graph.md`,
+  that input followed by the instructions template is written to
+  `.rwf/umbrellas/<ticket-id>.md`. The input file can be kept anywhere outside
+  the repository, so no temporary file is added to it. With `--remote`, the
+  input travels on the CMD branch as `.rwf/ci/stdin` (see
+  [Remote Commands](#remote-commands)).
+- Otherwise, the graph template followed by the instructions template is
   written there, with the ticket ID filled in, and opened in Git's configured
   editor (`git var GIT_EDITOR`).
 
@@ -1355,11 +1395,29 @@ deleted and nothing else changes. Otherwise it is verified before the command
 returns (see [Creating the tickets](#creating-the-tickets)); a failure is
 reported loudly with a specific error message.
 
-`umbrella edit` reopens a pending breakdown file in the editor and verifies it
-again when the editor closes. `<issue-id>` defaults to the current ticket. It
-is only possible while the file is pending, and only placeholder nodes may be
-changed; nodes that already have ticket IDs exist on the server. Changed
-titles are written to `tickets.csv` when the editor closes.
+`umbrella edit` changes a breakdown file and verifies it again. If standard
+input is redirected, that input replaces the file, so an agent can read the
+breakdown with `umbrella view`, change it and write it back; otherwise the file
+is opened in the editor. Only placeholders that have not been started may be
+changed. A placeholder that has been started or completed, that is marked as
+being converted (see [Creating the tickets](#creating-the-tickets)), or that
+has been converted into a ticket on the server, is locked; an edit that
+changes one is rejected, naming it. Changed titles are written to
+`tickets.csv`.
+
+`umbrella view`, `umbrella edit` and `umbrella list` find a breakdown file in
+`.rwf/umbrellas/` or, while a conversion is pending, in
+`.rwf/umbrellas/to-tickets/`.
+
+`umbrella view` prints the breakdown file, in the graph-file format that
+`umbrella make` and `umbrella edit` read. Once every placeholder in it has
+been converted into a ticket, the file no longer exists, and `umbrella view`
+reports that there is no pending breakdown.
+
+`umbrella list` lists the placeholders under the umbrella that have not been
+converted into tickets, as nested bullets following the breakdown files: a
+placeholder that is itself broken down shows its own placeholders one level
+further in. `--depth` limits how many levels are shown; the default is all.
 
 Graph template:
 
@@ -1374,12 +1432,14 @@ graph TD
 ```
 
 ## Node A
-<title>
+
+### <title>
 
 <description>
 
 ## Node B
-<title>
+
+### <title>
 
 <description>
 -->
@@ -1425,19 +1485,21 @@ graph TD
 ```
 
 ## Node A
-<title>
+
+### <title>
 
 <description>
 
 ## Node B
-<title>
+
+### <title>
 
 <description>
 ````
 
 - The `## Graph` section is a Mermaid graph whose edges funnel into the ticket
   being broken down. Its node IDs are placeholders, one per new ticket.
-- Each node has a `## Node <id>` section. Its first line is the ticket's
+- Each node has a `## Node <id>` section. Its `###` heading is the ticket's
   title; the rest is the description.
 - The graph is self-contained: it does not refer to existing tickets other
   than the one being broken down.
@@ -1456,10 +1518,23 @@ has a placeholder ID nests another level, e.g. `660.A.B`. Uppercase only
 avoids branch-name collisions on case-insensitive filesystems.
 
 Placeholder rows are added to `tickets.csv` so work can continue offline, and
-a placeholder ticket may be started. A `git push` should preferably not be
-done until its tickets have been created on the tracker.
+a placeholder ticket may be started, claimed, tested and merged like any other.
 
-When a placeholder is replaced by a real ticket ID:
+A placeholder need never become a ticket on the server. Breaking work down is
+often an engineering step, splitting a problem into tasks small enough that an
+agent stays within each one's scope, rather than something the ticket server
+needs to show; and writes to the server are limited. So only the larger pieces
+are converted into tickets, and the rest stay permanent placeholders, tracked
+in the repository. In a car, the engine and the injector assembly would get
+tickets, while the hose connecting them is still tracked but needs no ticket of
+its own. `to-tickets --depth` chooses how far down conversion goes (see
+[Ticket synchronization](#ticket-synchronization)).
+
+When a placeholder is replaced by a real ticket ID, every placeholder below it
+is renamed too, with the new ticket number in place of the converted part: when
+`660.A.B` becomes 812, `660.A.B.C` becomes `812.C` and `660.A.B.C.D` becomes
+`812.C.D`. Its breakdown file `.rwf/umbrellas/660.A.B.md` becomes `812.md`. For
+the converted placeholder and for each renamed one:
 
 - Every reference to it in `tickets.csv` and in the umbrella's
   `merge-authorise.csv` is replaced.
@@ -1467,9 +1542,12 @@ When a placeholder is replaced by a real ticket ID:
   records the placeholder, because its branch's identity commit still names the
   placeholder. Parent lookup and the `tickets.csv` merge driver match on
   `alias`. A ticket created on the tracker before it was started has a blank
-  `alias`.
-- Its branches (issue, PRELIM and UMBRELLA) are renamed. On the server the new
-  names are pushed and the placeholder-named branches are deleted.
+  `alias`. If the ticket is renamed again later, for example `660.A.B.C` to
+  `812.C` and then to 915, `alias` keeps the first placeholder, since that is
+  what the immutable identity commit names.
+- Its branches (issue, PRELIM and UMBRELLA) are renamed, since their names
+  contain the placeholder. The rename works as for a title change (see
+  [Branch Names](#branch-names)).
 
 ### Creating the Tickets
 
@@ -1478,33 +1556,71 @@ cycles, every node has a path to the ticket being broken down, every node has
 a section with a title, and no node refers to an existing ticket other than
 the one being broken down.
 
-The tickets are created by `to-tickets` (see
-[Ticket synchronization](#ticket-synchronization)):
+Placeholders are converted into tickets by `to-tickets`, to the depth it is
+given (see [Ticket synchronization](#ticket-synchronization)):
 
-1. For each node, mark its heading as `## Node <id> - ticket creation
-   attempted`, then create the ticket through `.rwf/repo/tracker`. On a retry,
-   a node marked as attempted is first looked up on the server by its exact
-   title and only created if it is not found.
-2. As each ticket is created, replace its placeholder with the ticket ID in
-   the file, in `tickets.csv` and in the umbrella's `merge-authorise.csv`.
-3. When every ticket exists, synchronize the dependencies, append the
-   breakdown note to the umbrella ticket's description, delete the pending
-   file and commit.
+1. In each affected breakdown file, mark the heading of every placeholder being
+   converted as `## Node <id> - converting to ticket`, move the file from
+   `.rwf/umbrellas/` to `.rwf/umbrellas/to-tickets/`, and commit, before any
+   ticket is created.
+2. Create the tickets in bulk through `.rwf/repo/tracker`. For each node:
+   - Created: replace its placeholder with the ticket ID in the file, in
+     `tickets.csv` and in the umbrella's `merge-authorise.csv`, and remove the
+     mark.
+   - Rejected, for example "submitted too quickly": no ticket was made, so the
+     node is left as it is and is tried again later.
+   - Outcome unknown, for example a request that timed out without a response:
+     change the mark to `## Node <id> - ticket creation attempted`. On a retry,
+     such a node is first looked up on the server by its exact title and only
+     created if it is not found.
+3. Synchronize the dependency links between the umbrella's tickets on the
+   server and write the breakdown notes (see [Breakdown note](#breakdown-note)).
+   Then, for each file in `.rwf/umbrellas/to-tickets/`:
+   - no placeholders left: delete it;
+   - placeholders left, none of them marked: move it back to
+     `.rwf/umbrellas/`;
+   - any node still marked: leave it there.
 
-If the tracker is unreachable, the partly converted file stays in place, and
-a later `to-tickets` or `done --remote` resumes it.
+   Commit.
+
+A file left in `.rwf/umbrellas/to-tickets/` has a conversion still pending,
+for example because the tracker was unreachable or a limit was reached. A
+later `to-tickets` or `done --remote` finishes it, converting only its marked
+nodes.
 
 ### Breakdown Note
 
-The note is appended to the end of the umbrella ticket's description, not
-added as a comment. It contains:
+Each umbrella's breakdown note is written to the description of its nearest
+ancestor that is a ticket on the server: the umbrella itself if it is a
+ticket, otherwise the first ticket above it. The breakdown of `660.A.B` is in
+660's description, alongside 660's own breakdown and that of `660.A`. When a
+placeholder umbrella is converted into a ticket, its note moves to the new
+ticket's description.
 
-- The Mermaid graph, with each node labelled `<id> - <title>`, the title
-  truncated to about 10–15 characters at a word boundary and ending with `...`
-  when shortened. Where the tracker renders Mermaid links and tooltips, each
-  node links to its ticket and shows the full title on hover.
-- A list of the child tickets, one `#<id> - <title>` per line, so that links
-  and full titles are available even where the graph cannot link.
+The notes are the last part of the description, not comments, in tree order,
+the ticket's own breakdown first: 660, then `660.A`, then `660.A.B`. Each note
+runs from its `## Breakdown of …` heading to the next such heading or the end
+of the description. A conversion replaces only the note of the umbrella that
+changed, so each note always shows the current breakdown. A note contains, in
+order:
+
+1. The heading `## Breakdown of #<ticket-id>` for a ticket, which links to it,
+   or `## Breakdown of <ticket-id>` for a placeholder.
+2. The full Mermaid graph, tickets and placeholders alike, with each node
+   labelled `<ticket-id> - <title>`, the title truncated to about 10–15
+   characters at a word boundary and ending with `...` when shortened. Where
+   the tracker renders Mermaid links and tooltips, each ticket's node links to
+   it and shows the full title on hover.
+3. A section for each child. For a ticket on the server, only the heading
+   `### #<ticket-id> - <title>`, which links to the ticket and its description.
+   For a placeholder, the heading `### <ticket-id> - <title>` followed by its
+   description, since it has nothing to link to.
+
+The note is written in GitHub-flavoured Markdown, where `#<number>` links to
+the ticket even inside a heading (see
+[Ticket Links in Headings](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#github-ticket-links-in-headings)).
+For any other tracker, `.rwf/repo/tracker` converts it to that tracker's
+format.
 
 ## Pushing and Pulling
 
@@ -1537,7 +1653,14 @@ A remote command is the local command wrapped. On the CI VM, the wrapper:
 
 1. Checks and, if needed, registers RWF's Git merge drivers in the VM's
    clone (see [Merge drivers](#merge-drivers)).
-2. Runs the same command on the source branch.
+2. Runs the same command on the source branch. If the CMD branch has a
+   `.rwf/ci/stdin` file, the command's standard input is redirected from it
+   (`rwf <command> < .rwf/ci/stdin`); otherwise nothing is redirected. A client
+   that works only through the Git host writes `.rwf/ci/stdin` in the same
+   commit as `.rwf/ci/rwf`, and `rwf … --remote` does it with the command's own
+   standard input. The file exists only on the CMD branch, never on the source
+   branch, so it is removed with the CMD branch (see [CMD Branch
+   Cleanup](#cmd-branch-cleanup)).
 3. Adds and commits the command's changes on the source branch, and pushes.
    If the push is rejected because the branch has moved on, it pulls, which
    merges the new tip into its commit using the merge drivers, and pushes
@@ -1976,7 +2099,7 @@ commit with the message `RWF-VERSION`. `version-update` never commits.
       [Version commands](#version-commands)).
    2. A PRELIM merge that needed conflict resolution
       (`git merge-tree --write-tree <merge>^1 <merge>^2` reports a conflict;
-      see [preliminary feature testing](Workflow%20in%20a%20Nutshell%20-%20preliminary%20feature%20testing.md#git-recomputing-a-merges-conflicts-with-merge-tree))
+      see [preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#git-recomputing-a-merges-conflicts-with-merge-tree))
       gets `R+=1, S=1`. Otherwise, a changed or untested implementation gets
       `R+=1, S=0`. For a previously tested, unchanged implementation on a moved
       parent, keep `R` and add 1 to the starting `S`. An unchanged retry on the
