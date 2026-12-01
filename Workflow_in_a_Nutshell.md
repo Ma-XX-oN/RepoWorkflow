@@ -1877,8 +1877,9 @@ A remote command is the local command wrapped. On the CI VM, the wrapper:
 3. Adds and commits the command's changes on the source branch, and pushes.
    If the push is rejected because the branch has moved on, it pulls, which
    merges the new tip into its commit using the merge drivers, and pushes
-   again, repeating until the push succeeds. If that merge reports a real
-   conflict, it does not push: it records the conflict in
+   again, repeating until the push succeeds. It never rebases: rebasing would
+   rewrite commits that test evidence and version tags refer to. If that merge
+   reports a real conflict, it does not push: it records the conflict in
    `.rwf/ci/cmd-results.txt` and contacts the author.
 4. Writes the command's standard output and standard error to
    `.rwf/ci/cmd-results.txt`, and adds, commits and pushes it on the CMD
