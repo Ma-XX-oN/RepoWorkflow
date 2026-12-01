@@ -16,6 +16,11 @@ are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md).
 - [Git: Merge Driver Working Directory and Shared Configuration](#git-merge-driver-working-directory-and-shared-configuration)
 - [Git: Stash Restore of Staged Changes](#git-stash-restore-of-staged-changes)
 - [Git: Recomputing a Merge's Conflicts With `merge-tree`](#git-recomputing-a-merges-conflicts-with-merge-tree)
+- [Git: Blame After a Conflicted Merge and a Cherry-Pick](#git-blame-after-a-conflicted-merge-and-a-cherry-pick)
+- [Git: Whitespace-Insensitive Diff vs Token Comparison](#git-whitespace-insensitive-diff-vs-token-comparison)
+- [Git: Finding the Ticket That Brought a Commit In](#git-finding-the-ticket-that-brought-a-commit-in)
+- [Git: Hiding RWF Commits From a Log Graph](#git-hiding-rwf-commits-from-a-log-graph)
+- [Ticket Records: Storage in the Code vs on `rwf/UMBRELLA-main`](#ticket-records-storage-in-the-code-vs-on-rwfumbrella-main)
 - [GitHub: Delayed Execution With an Environment Wait Timer](#github-delayed-execution-with-an-environment-wait-timer)
 - [GitHub: Wait Timer on a Free Private Repository](#github-wait-timer-on-a-free-private-repository)
 - [GitHub: Billing of a Sleeping Job](#github-billing-of-a-sleeping-job)
@@ -246,6 +251,1402 @@ exit 0 (clean)
 conflict even after it was resolved and committed, and reports none for a
 clean merge. A merge that applied cleanly but was edited before committing is
 not detected; RWF's automated merges leave no chance for such edits.
+
+## Git: Blame After a Conflicted Merge and a Cherry-Pick
+
+**Checks:** what `git blame` reports for lines after a merge that needed
+conflict resolution, and for a line brought in by `git cherry-pick`. This
+decides whether blame can lead from a line to the ticket that owns it.
+
+**Nutshell rule:** none yet. It supports two proposals still being discussed:
+a dependency map built from per-test coverage and blame, and experiment
+tickets whose commits may be cherry-picked but never merged.
+
+**Ran:** locally, Git 2.49.0.windows.1, on 2026-11-28 at 18:44 UTC.
+
+**Script** (`C:/tmp/blame-merge-test/run.sh`):
+
+```sh
+#!/bin/sh
+# Show what git blame reports for lines after a conflicted merge and a
+# cherry-pick: parent-1 lines, parent-2 lines, resolution lines.
+set -e
+cd "$(dirname "$0")"
+rm -rf repo
+git init -q -b main repo
+cd repo
+git config user.name t
+git config user.email t@t
+printf 'a\nb\nc\n' > f.txt
+git add f.txt
+git commit -q -m "base"
+git checkout -q -b issue
+printf 'a\nISSUE\nc\nissue-only\n' > f.txt
+git commit -q -am "issue change"
+git checkout -q -b experiment main
+printf 'exp\n' > e.txt
+git add e.txt
+git commit -q -m "experiment line"
+git checkout -q main
+printf 'a\nMAIN\nc\n' > f.txt
+git commit -q -am "main change"
+git merge -q issue -m "merge issue" || true
+printf 'a\nRESOLVED\nc\nissue-only\n' > f.txt
+git add f.txt
+git commit -q -m "merge issue (resolved)"
+git cherry-pick -x experiment >/dev/null
+echo "--- log"
+git log --oneline --graph --all
+echo "--- blame f.txt"
+git blame -s f.txt
+echo "--- blame e.txt (cherry-picked)"
+git blame -s e.txt
+git log -1 --format=%B
+```
+
+**Results** (Git's conflict messages omitted):
+
+```text
+--- log
+* 2d69174 experiment line
+*   dc87e70 merge issue (resolved)
+|\
+| * bdc9578 issue change
+* | bbbf334 main change
+|/
+| * fb3d9df experiment line
+|/
+* 78e2fe7 base
+--- blame f.txt
+^78e2fe7 1) a
+dc87e706 2) RESOLVED
+^78e2fe7 3) c
+bdc9578c 4) issue-only
+--- blame e.txt (cherry-picked)
+2d69174a 1) exp
+experiment line
+
+(cherry picked from commit fb3d9dfc87e0236995ec3967b357924d12896894)
+```
+
+**Conclusion:** after a merge, a line taken unchanged from either parent is
+blamed on that parent's commit (`a` and `c` on the base, `issue-only` on the
+issue branch). Only a line that matches neither parent, such as a conflict
+resolution, is blamed on the merge commit itself. In RWF that is the ticket's
+own landing merge, so blame still leads to the right ticket. A cherry-pick
+creates a new commit with a new SHA on the receiving branch, and blame points
+at that commit, not at the original: cherry-picking from an experiment does
+not attribute lines to the experiment. `-x` keeps the original commit's ID in
+the message, recording the source without affecting blame.
+
+## Git: Whitespace-Insensitive Diff vs Token Comparison
+
+**Checks:** whether `git diff -w` can verify that a commit only reformats
+code, and whether comparing token streams can instead.
+
+**Nutshell rule:** none yet. It supports the proposed `RWF-REFORMAT` commits,
+checked by a `.rwf/repo/normalize [--lang <language>] <file>` adapter that
+prints a file's meaningful content for comparison before and after.
+
+**Ran:** locally, Git 2.49.0.windows.1 and Python 3.13.1, on 2026-11-28 at
+18:57 UTC.
+
+**Whitespace-insensitive diff.** `a.py` and `b.py` differ only in that `b = 3`
+has been moved out of the `if` block, which changes behaviour:
+
+```sh
+printf 'if x:\n  a = 1\n  b = 3\n' > C:/tmp/reformat-check/a.py
+printf 'if x:\n  a = 1\nb = 3\n' > C:/tmp/reformat-check/b.py
+git diff --no-index -w --stat C:/tmp/reformat-check/a.py C:/tmp/reformat-check/b.py
+```
+
+The diff printed nothing: `-w` reports the two files as the same.
+
+**Token comparison** (`C:/tmp/reformat-check/tokens.py`):
+
+```python
+"""Compare Python sources by token stream, ignoring layout and comments.
+
+Shows that a backslash continuation and a comment change compare equal, while
+an indentation change, which `git diff -w` ignores, does not.
+"""
+import io
+import tokenize
+
+SKIP = {tokenize.COMMENT, tokenize.NL}
+
+
+def tokens(src):
+  """Return the source's tokens without comments or non-logical newlines."""
+  return [(t.type, t.string) for t in
+          tokenize.generate_tokens(io.StringIO(src).readline)
+          if t.type not in SKIP]
+
+
+BASE = "if x:\n  a = 1 + 2\n  b = 3\n"
+CASES = {
+  "backslash continuation": "if x:\n  a = 1 + \\\n      2\n  b = 3\n",
+  "comment added": "if x:  # check\n  a = 1 + 2\n  b = 3\n",
+  "indentation changed": "if x:\n  a = 1 + 2\nb = 3\n",
+}
+
+for name, src in CASES.items():
+  print(f"{name}: {'same' if tokens(src) == tokens(BASE) else 'DIFFERENT'}")
+```
+
+**Results:**
+
+```text
+backslash continuation: same
+comment added: same
+indentation changed: DIFFERENT
+```
+
+**Conclusion:** `git diff -w` cannot verify a reformat: it misses an
+indentation change that alters Python's behaviour, and it would also reject
+reformats that re-wrap lines. Comparing token streams works for Python: a `\`
+continuation and a comment compare equal, while indentation still counts
+because `tokenize` turns it into `INDENT` and `DEDENT` tokens. The check
+depends on the language, so it needs a per-language adapter. This test
+dropped every comment; the proposal keeps comments that a tool treats as
+instructions, such as `# type: ignore`.
+
+## Git: Finding the Ticket That Brought a Commit In
+
+**Checks:** whether a commit, found for example with `git blame`, can be traced
+to the ticket whose landing brought it into a branch, through PRELIMs and
+nested umbrellas; whether Git's default merge messages or RWF's version tags
+identify the landing merges; which is faster; and what deleting a branch's
+name removes.
+
+**Nutshell rule:** none yet. It supports the proposed dependency map, which
+needs the owning ticket of each line a test runs.
+
+**Ran:** locally, Git 2.49.0.windows.1, on 2026-11-28 between 19:12 and 19:38
+UTC, in four steps.
+
+### Through a Nested Umbrella
+
+`C:/tmp/ticket-lookup-test/run.sh` merged two children directly into an
+umbrella, with a conflict, and the umbrella into `main`, with invented merge
+messages. Walking `main`'s first-parent history to the merge that brought a
+commit in, then repeating along that merge's second parent, found the right
+child for the child's commit, its conflict resolution and the sibling's line,
+and no ticket for a commit made directly on `main`.
+
+A first attempt, `git rev-list --ancestry-path --first-parent <commit>^..<branch>`,
+printed nothing: with `--first-parent`, Git never walks down to the
+side-branch commit, so it cannot work out the ancestry path. The walk below
+checks `git merge-base --is-ancestor` for each first-parent commit instead.
+
+### Through PRELIMs: Merge Messages vs Tags
+
+`C:/tmp/ticket-lookup-test/prelim.sh` added PRELIMs, still with invented
+messages, and showed that the path alternates between PRELIM merges and
+landing merges: the owner is the ticket of the last landing merge passed.
+`prelim2.sh` then used only what RWF already produces: RWF-style branch names,
+Git's default merge messages, and version tags as
+[Done](Workflow_in_a_Nutshell.md#done) defines them. Ticket 9 also has a
+passing tag on its issue branch, on the second parent of a PRELIM merge, to
+check that the tag method does not mistake that merge for a landing.
+
+**Script** (`C:/tmp/ticket-lookup-test/prelim2.sh`):
+
+```sh
+#!/bin/sh
+# Find which ticket owns a commit when every landing goes through a PRELIM,
+# using only what RWF already produces, in two ways:
+#   by message: Git's default merge messages, which name the merged branch;
+#   by tag:     a landing merge carries the parent's new version tag, and its
+#               second parent carries the passing run's tag naming the ticket.
+#
+# History, following the Nutshell's PRELIM rules (the parent is always the
+# first parent):
+#   - umbrella 5 (issue.5.0--stack) branches from main; tickets 8 and 9 branch
+#     from it;
+#   - 8 lands first (its PRELIM needs no merge);
+#   - 9 passes on its issue branch, then its PRELIM starts at umbrella 5's new
+#     tip and merges 9 in, with a conflict; the PRELIM fails, gets a fix,
+#     passes and lands;
+#   - main moves; 5's PRELIM starts at main's tip, merges umbrella 5 in,
+#     passes and lands on main.
+set -e
+cd "$(dirname "$0")"
+rm -rf prelim2-repo
+git init -q -b main prelim2-repo
+cd prelim2-repo
+git config user.name t
+git config user.email t@t
+git config merge.conflictStyle merge
+
+printf 'a\nb\nc\n' > f.txt
+git add f.txt
+git commit -q -m "base"
+git tag v4.0.0
+
+git checkout -q -b issue.5.0--stack
+git commit -q --allow-empty -m "identity: issue 5"
+
+git checkout -q -b issue.8.0--push
+printf 'a\nEIGHT\nc\n' > f.txt
+git commit -q -am "8: change"
+git tag v4.0.0-issue.8.0.0.0
+git checkout -q -b PRELIM-issue.8.0.0.0
+git checkout -q issue.5.0--stack
+git merge -q --no-ff --no-edit PRELIM-issue.8.0.0.0
+git tag v4.0.0-issue.5.0.0.0
+
+git checkout -q -b issue.9.0--pop issue.5.0--stack~1
+printf 'a\nNINE\nc\n' > f.txt
+git commit -q -am "9: change"
+NINE=$(git rev-parse HEAD)
+git tag v4.0.0-issue.9.0.0.0
+
+git checkout -q -b PRELIM-issue.9.0.0.1 issue.5.0--stack
+git merge -q --no-edit issue.9.0--pop 2>/dev/null || true
+printf 'a\nEIGHT+NINE\nc\n' > f.txt
+git add f.txt
+git commit -q --no-edit
+RESOLVE=$(git rev-parse HEAD)
+git commit -q --allow-empty -m "RWF-VERSION"
+git tag v4.0.0-issue.9.0.1.1-CI-FAIL
+printf 'a\nEIGHT+NINE\nc\nnine-fix\n' > f.txt
+git commit -q -am "9: fix on PRELIM"
+FIX=$(git rev-parse HEAD)
+git commit -q --allow-empty -m "RWF-VERSION"
+git tag v4.0.0-issue.9.0.2.1
+git checkout -q issue.5.0--stack
+git merge -q --no-ff --no-edit PRELIM-issue.9.0.0.1
+git tag v4.0.0-issue.5.0.1.0
+
+git checkout -q main
+printf 'main-only\n' > g.txt
+git add g.txt
+git commit -q -m "unrelated main change"
+MAIN=$(git rev-parse HEAD)
+git tag v4.0.1
+
+git checkout -q -b PRELIM-issue.5.0.1.1 main
+git merge -q --no-ff --no-edit issue.5.0--stack
+git commit -q --allow-empty -m "RWF-VERSION"
+git tag v4.0.1-issue.5.0.1.1
+git checkout -q main
+git merge -q --no-ff --no-edit PRELIM-issue.5.0.1.1
+git tag v4.1.0
+
+# Print the commit on <branch>'s first-parent history that brought <commit>
+# in: the first one, walking back, whose first parent does not contain it.
+landing() {
+  for m in $(git rev-list --first-parent "$2"); do
+    if ! git rev-parse -q --verify "$m^1" >/dev/null ||
+       ! git merge-base --is-ancestor "$1" "$m^1"; then
+      echo "$m"
+      return
+    fi
+  done
+}
+
+# Print the ticket a landing merge landed, or nothing if <merge> isn't one.
+landed_by_message() {
+  git log -1 --format=%s "$1" |
+    sed -n "s/^Merge branch 'PRELIM-issue\.\([0-9A-Z.]*\)\.[0-9]*\.[0-9]*\.[0-9]*\(-[^']*\)\{0,1\}'.*/\1/p"
+}
+
+# A landing merge is tagged with the parent's version (a passing tag: no
+# -CI-FAIL / -CI-SKIP-FAIL); the ticket is in its second parent's passing tag.
+passing_tags() {
+  git tag --points-at "$1" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-issue\.[0-9A-Z.]+)?(-CI-SKIP)?$'
+}
+landed_by_tag() {
+  [ -n "$(passing_tags "$1")" ] || return 0
+  git rev-parse -q --verify "$1^2" >/dev/null || return 0
+  passing_tags "$1^2" |
+    sed -n 's/^v[0-9.]*-issue\.\([0-9A-Z.]*\)\.[0-9]*\.[0-9]*\.[0-9]*\(-CI-SKIP\)\{0,1\}$/\1/p' |
+    head -n 1
+}
+
+# Follow landings into each merge's second parent until the commit itself is
+# reached. The owner is the ticket of the last landing merge passed.
+owner() {
+  method=$1
+  commit=$2
+  branch=$3
+  who="none (made directly on $3)"
+  path=""
+  while :; do
+    m=$(landing "$commit" "$branch")
+    t=$("landed_by_$method" "$m")
+    path="$path $(git rev-parse --short "$m")${t:+[$t]}"
+    [ -n "$t" ] && who=$t
+    [ "$m" = "$commit" ] && break
+    branch="$m^2"
+  done
+  echo "  $method:$path => owner: $who"
+}
+
+check() {
+  echo "--- $1"
+  owner message "$2" main
+  owner tag "$2" main
+}
+
+echo "--- graph"
+git log --oneline --graph --decorate=short --all
+check "9's own commit" "$NINE"
+check "conflict resolution in 9's PRELIM merge" "$RESOLVE"
+check "fix made on 9's PRELIM" "$FIX"
+check "a commit made directly on main" "$MAIN"
+```
+
+**Results** (Git's conflict messages omitted; `[n]` marks a landing merge and
+the ticket it landed):
+
+```text
+--- graph
+*   bee0d45 (HEAD -> main, tag: v4.1.0) Merge branch 'PRELIM-issue.5.0.1.1'
+|\
+| * bd7535d (tag: v4.0.1-issue.5.0.1.1, PRELIM-issue.5.0.1.1) RWF-VERSION
+| * f62c289 Merge branch 'issue.5.0--stack' into PRELIM-issue.5.0.1.1
+|/|
+| *   bee8500 (tag: v4.0.0-issue.5.0.1.0, issue.5.0--stack) Merge branch 'PRELIM-issue.9.0.0.1' into issue.5.0--stack
+| |\
+| | * 41c2251 (tag: v4.0.0-issue.9.0.2.1, PRELIM-issue.9.0.0.1) RWF-VERSION
+| | * 573c4fb 9: fix on PRELIM
+| | * 9d17dfe (tag: v4.0.0-issue.9.0.1.1-CI-FAIL) RWF-VERSION
+| | * 70d6103 Merge branch 'issue.9.0--pop' into PRELIM-issue.9.0.0.1
+| |/|
+| | * 55b66f6 (tag: v4.0.0-issue.9.0.0.0, issue.9.0--pop) 9: change
+| * |   2963583 (tag: v4.0.0-issue.5.0.0.0) Merge branch 'PRELIM-issue.8.0.0.0' into issue.5.0--stack
+| |\ \
+| | |/
+| |/|
+| | * e1b719a (tag: v4.0.0-issue.8.0.0.0, issue.8.0--push, PRELIM-issue.8.0.0.0) 8: change
+| |/
+| * e518add identity: issue 5
+* | ff8e64d (tag: v4.0.1) unrelated main change
+|/
+* 8642bc1 (tag: v4.0.0) base
+--- 9's own commit
+  message: bee0d45[5] f62c289 bee8500[9] 70d6103 55b66f6 => owner: 9
+  tag: bee0d45[5] f62c289 bee8500[9] 70d6103 55b66f6 => owner: 9
+--- conflict resolution in 9's PRELIM merge
+  message: bee0d45[5] f62c289 bee8500[9] 70d6103 => owner: 9
+  tag: bee0d45[5] f62c289 bee8500[9] 70d6103 => owner: 9
+--- fix made on 9's PRELIM
+  message: bee0d45[5] f62c289 bee8500[9] 573c4fb => owner: 9
+  tag: bee0d45[5] f62c289 bee8500[9] 573c4fb => owner: 9
+--- a commit made directly on main
+  message: ff8e64d => owner: none (made directly on main)
+  tag: ff8e64d => owner: none (made directly on main)
+```
+
+Both methods find the same owner in every case. By message, a landing merge's
+subject starts with `Merge branch 'PRELIM-issue.<ticket-id>.…'`; a PRELIM
+merge names the issue or umbrella branch it merges in instead. On `main`, Git
+leaves out "into main". By tag, a landing merge carries a passing version tag
+and its second parent's passing tag names the ticket; a PRELIM merge is never
+tagged itself.
+
+### Speed of the Two Methods
+
+**Script** (`C:/tmp/ticket-lookup-test/bench.sh`, run on `prelim2.sh`'s
+repository, to which it adds 5,000 tags):
+
+```sh
+#!/bin/sh
+# Time the two ways of recognising a landing merge in prelim2-repo: reading
+# the merge's message vs reading the tags on it and its second parent. Runs
+# each 100 times, then again after adding 5,000 unrelated tags, since
+# `git tag --points-at` reads every tag.
+set -e
+cd "$(dirname "$0")/prelim2-repo"
+M=$(git rev-parse 'issue.5.0--stack')
+
+by_message() {
+  git log -1 --format=%s "$M" >/dev/null
+}
+by_tag() {
+  git tag --points-at "$M" >/dev/null
+  git tag --points-at "$M^2" >/dev/null
+}
+
+bench() {
+  for f in by_message by_tag; do
+    start=$(date +%s%N)
+    i=0
+    while [ $i -lt 100 ]; do "$f"; i=$((i + 1)); done
+    end=$(date +%s%N)
+    echo "  $f: $(( (end - start) / 100000 )) us per lookup"
+  done
+}
+
+echo "--- $(git tag | wc -l) tags"
+bench
+BASE=$(git rev-parse "$M^1")
+i=0
+while [ $i -lt 5000 ]; do
+  echo "create refs/tags/bench-$i $BASE"
+  i=$((i + 1))
+done | git update-ref --stdin
+echo "--- $(git tag | wc -l) tags (loose)"
+bench
+git pack-refs --all
+echo "--- $(git tag | wc -l) tags (packed)"
+bench
+```
+
+**Results:**
+
+```text
+--- 10 tags
+  by_message: 61656 us per lookup
+  by_tag: 124774 us per lookup
+--- 5010 tags (loose)
+  by_message: 60716 us per lookup
+  by_tag: 902788 us per lookup
+--- 5010 tags (packed)
+  by_message: 64014 us per lookup
+  by_tag: 128075 us per lookup
+```
+
+Almost all of the 62 ms is starting a `git` process on Windows: the message
+method needs one call per landing merge, the tag method two. With thousands
+of loose tags, `git tag --points-at` is about 7× slower, because it reads every
+tag; packing the refs (`git pack-refs`, also done by `git gc`) restores it. An
+implementation that reads all tags once (`git for-each-ref`) and all messages
+once (`git log`) turns each lookup into a table lookup for either method.
+
+### Deleting a Branch's Name
+
+On a clone of `prelim2.sh`'s repository, `git log --graph --oneline --decorate
+--decorate-refs=refs/heads main` before and after
+`git branch -D PRELIM-issue.9.0.0.1` differed only in one label:
+
+```text
+before:  | | * 41c2251 (PRELIM-issue.9.0.0.1) RWF-VERSION
+after:   | | * 41c2251 RWF-VERSION
+```
+
+`git cat-file -p` on the landing merge shows what a merge commit stores: its
+tree, its two parents' IDs, author, committer and message, with no branch
+names. The PRELIM's name survives only in the default message:
+
+```text
+tree 902c9223ac71c076b3f18e46651d9cc111685f38
+parent 296358378f83fd6baa344777d3bf80b3b10adcd2
+parent 41c2251f17ce51480981525783376ec1182f097d
+author t <t@t> 1795893985 -0500
+committer t <t@t> 1795893985 -0500
+
+Merge branch 'PRELIM-issue.9.0.0.1' into issue.5.0--stack
+```
+
+**Conclusion:** a commit can be traced to its owning ticket through PRELIMs
+and nested umbrellas by walking first-parent histories down through each
+merge's second parent; the owner is the ticket of the last landing merge
+passed. Git's default merge messages identify landing merges and their
+tickets, as long as RWF never replaces them; version tags do too, as long as
+they are fetched and kept. The message never changes once committed, needs
+one Git call instead of two, and does not depend on tags. Deleting a branch
+deletes only its name: commits reachable from a merge stay, and the graph
+keeps its shape. Commits that nothing merged, such as an experiment's or an
+abandoned ticket's, are reachable only through their branch's name; deleting
+it orphans them, and `git gc` eventually removes them.
+
+## Git: Hiding RWF Commits From a Log Graph
+
+**Checks:** whether `git log --graph` can be shown without RWF's own commits
+(`RWF-BRANCH`, `RWF-VERSION`, `RWF-EVIDENCE`, `RWF-TICKETS`, …) while the
+graph stays connected and Git's edge colours stay correct, for any format,
+and with chosen kinds of RWF commit kept visible.
+
+**Nutshell rule:** none yet. It is the prototype of a proposed `rwf log`
+command. The prototype is in Perl; `rwf log` itself is to be written in
+Python.
+
+**Ran:** locally, Git 2.49.0.windows.1 and Perl from Git for Windows, on
+2026-11-30 around 07:00 UTC, on a repository rebuilt from the
+[Done](Workflow_in_a_Nutshell.md#done) section's longer example (ticket 9 in
+umbrella 5, with sibling tickets 6, 7, 8 and 10 and a buffer umbrella 1).
+
+### What Doesn't Work
+
+- **`git log --graph --invert-grep --grep='^RWF-[A-Z]+:'`.** `--grep` only
+  decides which commits are printed. Git still draws edges from each commit's
+  real parents and, unlike path filtering, doesn't rewrite parents for
+  commits removed by `--grep`, so edges to hidden parents disappear and the
+  merge connectors (`|\`, `|/`) break.
+- **Filtering the rendered lines.** Deleting the lines of hidden commits keeps
+  the graph only where a line has vertical edges alone; a line that also
+  carries diagonal edges (`/`, `\`) for other lanes has to be kept as graph
+  only. The graph then stays connected, but Git colours each edge from the
+  node it leaves, so an edge that passed through a hidden node changes colour
+  there. Recolouring Git's output after the fact never covered every case.
+
+### What Works: Temporary Grafts
+
+The hidden commits are removed from the history Git sees, so Git lays out and
+colours a graph that never contained them:
+
+1. Find the RWF commits to hide from each commit's subject.
+2. For each visible commit, replace each hidden parent with that parent's
+   nearest visible ancestors.
+3. Write a replacement commit for each visible commit whose parents changed,
+   identical but for its `parent` lines, under a private namespace
+   `refs/rwf-log/`, in one batch (`git cat-file --batch`,
+   `git hash-object -w --stdin-paths`, `git update-ref --stdin`).
+4. Run `git log --graph` with `GIT_REPLACE_REF_BASE=refs/rwf-log/`, starting
+   from every branch and tag, each moved to its nearest visible commit.
+5. Delete the `refs/rwf-log/` refs.
+
+The real history is never changed: only that one `git log` process reads the
+replacements (Git's normal namespace is `refs/replace/`), and the replacement
+objects become unreachable and are removed by `git gc`.
+
+By default every RWF commit is hidden. `--show` keeps chosen kinds visible
+and hides the rest; `--hide` hides only chosen kinds. A selector is `KEY`,
+`KEY:SUBKIND` or `all`:
+
+| Key | Sub-kinds, from the subject |
+| --- | --- |
+| `VERSION` | `umbrella-align`, `issue-next`, `umbrella-next` |
+| `EVIDENCE` | `FAIL`, `SKIP-FAIL`, `SKIP-SUCCEED`, `INCOMPLETE`; `SUCCEED` when the subject has no outcome word |
+| `TICKETS` | `start`, `reopen`, `resume`, `reclaim`, `pause`, `abort`, `done`, `add` |
+| `BRANCH`, `WORKAROUND`, `REFORMAT` | none |
+
+**Script** (`C:/tmp/done-example-test/rwf-log2.pl`):
+
+```perl
+#!/usr/bin/perl
+# Prototype of `rwf log`, approach 2: Git draws the filtered history itself.
+#
+# Usage: perl rwf-log2.pl [--show <sel>[,<sel>...] | --hide <sel>[,<sel>...]]
+#                         [<git log options>...]
+#   e.g. perl rwf-log2.pl
+#        perl rwf-log2.pl --format='%h %s%d'
+#        perl rwf-log2.pl --show EVIDENCE:FAIL,EVIDENCE:INCOMPLETE
+#        perl rwf-log2.pl --hide TICKETS,VERSION:issue-next
+#
+# By default every RWF commit is hidden. A selector is KEY or KEY:SUBKIND,
+# case-insensitive, or `all`:
+#   --show <sel>...  keep the matching RWF commits visible, hide the rest;
+#   --hide <sel>...  hide only the matching RWF commits.
+# KEY is the word after RWF- (BRANCH, VERSION, EVIDENCE, TICKETS, WORKAROUND,
+# REFORMAT). SUBKIND, read from the subject:
+#   VERSION   umbrella-align, issue-next, umbrella-next (the words before "(")
+#   EVIDENCE  FAIL, SKIP-FAIL, SKIP-SUCCEED, INCOMPLETE, or SUCCEED when the
+#             subject has no outcome word
+#   TICKETS   start, reopen, resume, reclaim, pause, abort, done, add (the
+#             first word inside the parentheses)
+#   others    none
+#
+# Hidden commits are removed from the history Git sees, using temporary
+# replacement commits ("grafts"):
+#   1. Find the RWF commits to hide, from each commit's subject
+#      (git rev-list --all --format='%H %s', matched in Perl).
+#   2. For each visible commit, replace each hidden parent by that parent's
+#      nearest visible ancestors.
+#   3. Write a replacement for every visible commit whose parents changed, in
+#      a private namespace (refs/rwf-log/), in one batch: read the originals
+#      with `git cat-file --batch`, rewrite their parent lines, write them with
+#      `git hash-object -w --stdin-paths`, and create the refs with
+#      `git update-ref --stdin`.
+#   4. Run `git log --graph` with GIT_REPLACE_REF_BASE=refs/rwf-log/, starting
+#      from every branch and tag, each moved to its nearest visible commit.
+#   5. Delete the refs/rwf-log/ refs. The replacement objects are left for
+#      `git gc` to remove.
+# Git lays out and colours a graph that never contains the hidden commits, so
+# every edge is drawn as Git would draw it, in any format.
+use strict;
+use warnings;
+use File::Temp qw(tempdir);
+use IPC::Open2;
+
+my $BASE = 'refs/rwf-log/';
+
+sub git_lines { my @l = `$_[0]`; chomp @l; return @l }
+
+# --show / --hide (both "--show X" and "--show=X")
+my ($mode, @sel) = ('hide-all');
+my @git_args;
+for (my $i = 0; $i < @ARGV; $i++) {
+  if ($ARGV[$i] =~ /^--(show|hide)(?:=(.*))?$/) {
+    die "rwf log: use --show or --hide, not both\n" if $mode ne 'hide-all' && $mode ne $1;
+    $mode = $1;
+    push @sel, split /,/, defined $2 ? $2 : $ARGV[++$i] // die "rwf log: --$1 needs a value\n";
+  } else {
+    push @git_args, $ARGV[$i];
+  }
+}
+@ARGV = @git_args;
+
+# KEY and SUBKIND of an RWF subject, or () for any other commit.
+sub kind {
+  my ($s) = @_;
+  my ($key, $rest) = $s =~ /^RWF-([A-Z]+):\s*(.*)$/ or return ();
+  my $sub = '';
+  if ($key eq 'VERSION') { ($sub = $rest) =~ s/\s*\(.*//; $sub =~ s/\s+/-/g }
+  elsif ($key eq 'EVIDENCE') { $sub = $rest =~ /^\S+\s+(\S+)/ ? $1 : 'SUCCEED' }
+  elsif ($key eq 'TICKETS') { $sub = $1 if $rest =~ /\((\S+?)[\s)]/ }
+  return ($key, $sub);
+}
+sub matches {
+  my ($key, $sub) = @_;
+  for (@sel) {
+    return 1 if lc eq 'all';
+    my ($k, $s) = split /:/, $_, 2;
+    next unless uc $k eq $key;
+    return 1 if !defined $s || lc $s eq lc $sub;
+  }
+  return 0;
+}
+
+# 1. hidden commits
+my %hidden;
+{
+  for (git_lines(q{git rev-list --all "--format=%H %s"})) {
+    next if /^commit /;    # rev-list prints a "commit <sha>" header line
+    my ($c, $s) = split ' ', $_, 2;
+    my ($key, $sub) = kind($s // '') or next;
+    my $hide = $mode eq 'hide-all' ? 1
+             : $mode eq 'show'     ? !matches($key, $sub)
+             :                       matches($key, $sub);
+    $hidden{$c} = 1 if $hide;
+  }
+}
+
+# all commits with their parents
+my %parents;
+for (git_lines('git rev-list --all --parents')) {
+  my ($c, @p) = split ' ';
+  $parents{$c} = \@p;
+}
+
+# 2. nearest visible ancestors of a commit (itself if visible)
+my %vis;
+sub visible {
+  my ($c) = @_;
+  return [$c] unless $hidden{$c};
+  return $vis{$c} if $vis{$c};
+  my (%seen, @r);
+  # iterative to avoid deep recursion on long hidden chains
+  my @stack = @{ $parents{$c} || [] };
+  my %done;
+  while (@stack) {
+    my $p = shift @stack;
+    next if $done{$p}++;
+    if (!$hidden{$p}) { push @r, $p unless $seen{$p}++ }
+    elsif ($vis{$p}) { $seen{$_}++ or push @r, $_ for @{ $vis{$p} } }
+    else { push @stack, @{ $parents{$p} || [] } }
+  }
+  return $vis{$c} = \@r;
+}
+
+my %graft;    # visible commit -> new parent list
+for my $c (keys %parents) {
+  next if $hidden{$c};
+  my (%seen, @np);
+  for my $p (@{ $parents{$c} }) { $seen{$_}++ or push @np, $_ for @{ visible($p) } }
+  $graft{$c} = \@np if "@np" ne "@{ $parents{$c} }";
+}
+
+# 3. write the replacement commits in one batch
+# inside the Git directory, by a relative path, so Perl and Git agree on it
+# whatever their path conventions (e.g. MSYS Perl with Git for Windows)
+chomp(my $gitdir = `git rev-parse --git-dir`);
+my $tmp = tempdir('rwf-log-XXXXXX', DIR => $gitdir, CLEANUP => 1);
+my @todo = sort keys %graft;
+if (@todo) {
+  my $pid = open2(my $out, my $in, 'git', 'cat-file', '--batch');
+  binmode $out; binmode $in;
+  my @paths;
+  for my $i (0 .. $#todo) {
+    print $in "$todo[$i]\n"; $in->flush;
+    my $hdr = <$out>;
+    my ($sha, $type, $size) = split ' ', $hdr;
+    my $body;
+    read $out, $body, $size; <$out>;    # content, then its newline
+    my ($head, $rest) = split /\n\n/, $body, 2;
+    my @h = grep { !/^parent / } split /\n/, $head;
+    my $tree = shift @h;
+    $head = join "\n", $tree, (map { "parent $_" } @{ $graft{$todo[$i]} }), @h;
+    my $path = "$tmp/$i";
+    open my $f, '>:raw', $path or die $!;
+    print $f defined $rest ? "$head\n\n$rest" : "$head\n";
+    close $f;
+    push @paths, $path;
+  }
+  close $in; waitpid $pid, 0;
+  my $pid2 = open2(my $o2, my $i2, 'git', 'hash-object', '-t', 'commit', '-w', '--stdin-paths');
+  print $i2 "$_\n" for @paths; close $i2;
+  my @new = <$o2>; chomp @new; waitpid $pid2, 0;
+  open my $ur, '|-', 'git', 'update-ref', '--stdin' or die $!;
+  print $ur "update $BASE$todo[$_] $new[$_]\n" for 0 .. $#todo;
+  close $ur or die "update-ref failed";
+}
+
+# 4. start points: every branch and tag, moved to its nearest visible commit
+my %start;
+for (git_lines(q{git for-each-ref "--format=%(objectname) %(*objectname)" refs/heads refs/tags refs/remotes})) {
+  my ($o, $peeled) = split ' ';
+  my $c = $peeled || $o;
+  next unless $parents{$c};
+  $start{$_}++ for @{ visible($c) };
+}
+
+# Git only colours and decorates automatically when its own output is a
+# terminal. Run from this wrapper, it can't tell (e.g. Git for Windows under
+# mintty sees a pipe), so make the decision here, the way Git would: colour
+# and decorations when our output is a terminal and TERM isn't dumb or unset.
+# An explicit --color / --no-color / --decorate / --no-decorate wins.
+my $tty = -t STDOUT && defined $ENV{TERM} && $ENV{TERM} ne 'dumb';
+my @auto;
+push @auto, '--color=always' if $tty && !grep { /^--(no-)?colou?r(=|$)/ } @ARGV;
+push @auto, '--decorate'     if -t STDOUT && !grep { /^--(no-)?decorate(=|$)/ } @ARGV;
+
+$ENV{GIT_REPLACE_REF_BASE} = $BASE;
+system('git', 'log', '--graph', "--decorate-refs-exclude=$BASE*", @auto, @ARGV, sort keys %start);
+
+# 5. clean up the private refs
+open my $del, '|-', 'git', 'update-ref', '--stdin' or die $!;
+print $del "delete $BASE$_\n" for @todo;
+close $del;
+```
+
+**Results.** `perl rwf-log2.pl --color=never --format='%h %s%d'`, the part
+around ticket 9's PRELIMs:
+
+```text
+| | | * 8331f9c Merge branch 'PRELIM-issue.9.0.2.1' into PRELIM-issue.9.0.4.0
+| | |/|
+| | | * dfb31ea p2.4 fix
+| | | *   4f51f88 Merge branch 'PRELIM-issue.9.0.2.0' into PRELIM-issue.9.0.2.1
+| | | |\
+| | | | * aedb5e2 p1.3 fix
+| | | | *   cab5321 Merge branch 'issue.9.0--ticket-9' into PRELIM-issue.9.0.2.0
+| | | | |\
+| | | | | * bb46542 i4
+| | | | | * e7a3ce6 i2
+| | | | | * cf7cd96 i1
+| |_|_|_|/
+|/| | | |
+| | * | |   29d48c3 Merge branch 'PRELIM-issue.8.0.-1.0' into issue.5.0--umbrella-5 (tag: v4.0.0-issue.5.0.2.0)
+```
+
+`i1`'s parent was ticket 9's hidden identity commit, and every commit below it
+on umbrella 5 is an RWF commit too, so its edge now runs to its nearest
+visible ancestor, `main`'s first commit.
+
+The same with `--show EVIDENCE:FAIL` keeps the three failed runs, connected
+like any other commit:
+
+```text
+| | | | * aedb5e2 p1.3 fix
+| | | | * 2696549 RWF-EVIDENCE: issue.9.0.2.1 FAIL (tag: v4.0.0-issue.9.0.2.1-CI-FAIL)
+| | | | *   cab5321 Merge branch 'issue.9.0--ticket-9' into PRELIM-issue.9.0.2.0
+| | | | |\
+| | | | | * bb46542 i4
+| | | | | * e4783db RWF-EVIDENCE: issue.9.0.1.0 FAIL (tag: v4.0.0-issue.9.0.1.0-CI-FAIL)
+| | | | | * e7a3ce6 i2
+| | | | | * f96452b RWF-EVIDENCE: issue.9.0.0.0 FAIL (tag: v4.0.0-issue.9.0.0.0-CI-FAIL)
+| | | | | * cf7cd96 i1
+```
+
+RWF commits left visible by each selector:
+
+| Selector | Visible RWF commits |
+| --- | --- |
+| (none) | none |
+| `--show EVIDENCE:FAIL,EVIDENCE:INCOMPLETE` | 3 `FAIL`, 3 `INCOMPLETE` |
+| `--show TICKETS:start` | the 6 starts |
+| `--hide TICKETS,VERSION:issue-next` | all `BRANCH` and `EVIDENCE`, `umbrella-align` and `umbrella-next` |
+| `--show all` | all 57: 7 `BRANCH`, 13 `EVIDENCE`, 14 `TICKETS`, 23 `VERSION` |
+
+No `refs/rwf-log/` refs or temporary directory remain after a run.
+
+**Conclusion:** grafting around the hidden commits lets Git draw the filtered
+history itself: the graph stays connected and Git's colouring is correct by
+construction, in any `--format` including Git's default (with its `Merge:`
+lines), and chosen RWF commits can be kept visible. Open points:
+
+- A branch or tag whose tip is a hidden commit loses its label, since Git no
+  longer shows that commit (here `issue.1.0--buffer`,
+  `issue.5.0--umbrella-5` and `issue.9.0--ticket-9`, which end in
+  `RWF-VERSION` commits). Temporary refs at each one's nearest visible commit
+  could restore the label.
+- Run from a wrapper, Git can't tell its output is a terminal (Git for
+  Windows under mintty sees a pipe), so the wrapper chooses colour and
+  decorations itself; that choice has not yet been tried in a terminal.
+- The time to write the replacements on a large history has not been
+  measured.
+
+## Ticket Records: Storage in the Code vs on `rwf/UMBRELLA-main`
+
+**Checks:** whether keeping the ticket records in the code (`tickets.csv` on
+the code branches, under a permanent buffer umbrella) or only on the orphan
+branch `rwf/UMBRELLA-main` makes a difference to speed, to behaviour under
+concurrent workers, to a contested or offline `start`, or to repository
+growth.
+
+**Nutshell rule:** none yet. Both are candidate designs for where ticket
+records live; the choice is open.
+
+**Ran:** locally, Git 2.49.0.windows.1 and Python 3.13.1, on 2026-11-30
+between 17:05 and 18:20 UTC. Each variant has a bare repository as the
+server and one clone per worker.
+
+The model:
+
+- **In code:** tickets live under a buffer umbrella (`issue.1.0--buffer`).
+  `start` is an `RWF-TICKETS` commit on the parent, pushed, then the issue
+  branch is made from it; `done` is an `RWF-TICKETS` commit on the PRELIM,
+  which lands with the merge.
+- **On `rwf/UMBRELLA-main`:** tickets live under `main`. `start` and `done`
+  are `RWF-TICKETS` commits on `rwf/UMBRELLA-main`; a landing pushes `main` and
+  `rwf/UMBRELLA-main` in one atomic push.
+- **Both:** a rejected push is followed by a fetch and a merge of the server's
+  copy, with the `tickets.csv` merge driver reconciling the records (an
+  ownership conflict fails the operation), and the push is retried. Tests and
+  version commits are left out, since they cost the same in both.
+
+**Merge-driver wrapper** (`C:/tmp/storage-bench/driver.sh`), counting each run
+before calling the stand-in driver `C:/tmp/done-example-test/tickets-merge.sh`,
+which implements the table under
+[Ordering and Merging](Workflow_in_a_Nutshell.md#ordering-and-merging):
+
+```sh
+#!/bin/sh
+# Merge driver wrapper for the storage benchmark: counts each run in <log>,
+# then runs the tickets.csv stand-in driver.
+# Usage (from Git): driver.sh <log> %O %A %B %P
+log=$1; shift
+echo run >> "$log"
+exec sh /c/tmp/done-example-test/tickets-merge.sh "$@"
+```
+
+**Script** (`C:/tmp/storage-bench/bench.py`):
+
+```python
+"""Benchmark the two ticket-record storage variants against a bare "server".
+
+  code    records in the code: tickets.csv on the code branches; tickets live
+          under a permanent buffer umbrella (issue.1.0--buffer); `start` is a
+          RWF-TICKETS commit on the parent (the buffer), pushed; `done` is a
+          RWF-TICKETS commit on the PRELIM, landed with the merge.
+  orphan  records only on the orphan branch rwf/UMBRELLA-main; tickets live
+          directly under main; `start` and `done` are RWF-TICKETS commits on
+          rwf/UMBRELLA-main; a landing pushes main and rwf/UMBRELLA-main in one
+          atomic push.
+
+Both variants: a rejected push is followed by a fetch and a merge of the
+server's copy (the tickets.csv merge driver reconciles the records; an
+ownership conflict fails the operation), then the push is retried. Tests and
+version commits are left out: they cost the same in both variants.
+
+Scenarios (each run for both variants):
+  single      one worker, 10 tickets in turn: time of start, a code commit and
+              done, with the local part and the push timed separately
+  concurrent  2, 4 and 8 workers at once, 5 tickets each: wall time, push
+              rejections, merges, merge-driver runs
+  contested   8 workers start the same ticket at once: how many succeed
+  offline     a start made offline, synchronised later: (a) when nobody else
+              touched the ticket, (b) when someone else started it meanwhile
+  growth      one worker, 300 tickets in turn; then repository size and the
+              time of git log and of reading tickets.csv
+
+Usage: python bench.py [scenario ...]   (default: all; growth takes longest)
+"""
+import csv
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+WORK = ROOT / "work"
+DRIVER = (ROOT / "driver.sh").as_posix()
+HEADER = ["issue", "alias", "title", "dependencies", "state", "claim-history",
+          "bump-ver", "revision"]
+TICKETS = ".rwf/tickets/0-999.csv"
+N_TICKETS = 400
+
+
+class Rejected(Exception):
+  """A push was rejected because the server moved."""
+
+
+class Claimed(Exception):
+  """The ticket is already claimed by someone else."""
+
+
+def git(repo, *args, check=True, inp=None):
+  """Run git in repo; return stdout."""
+  r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                     text=True, input=inp)
+  if check and r.returncode:
+    raise subprocess.CalledProcessError(r.returncode, args, r.stdout, r.stderr)
+  return r.stdout
+
+
+# ---- tickets.csv ------------------------------------------------------------
+def read_rows(path):
+  with open(path, newline="", encoding="utf-8") as f:
+    return list(csv.reader(f))
+
+
+def write_rows(path, rows):
+  buf = io.StringIO()
+  csv.writer(buf, lineterminator="\n").writerows(rows)
+  Path(path).write_text(buf.getvalue(), encoding="utf-8", newline="\n")
+
+
+def tk_start(path, tid, who):
+  rows = read_rows(path)
+  for r in rows[1:]:
+    if r[0] == str(tid):
+      if r[4] != "not_started":
+        raise Claimed(f"ticket {tid} is {r[4]} ({r[5].split('|')[0]})")
+      r[4] = "active"
+      r[5] = f"{who}|start~{time.time():.3f}|" + r[5]
+      r[7] = str(int(r[7]) + 1)
+  write_rows(path, rows)
+
+
+def tk_done(path, tid):
+  rows = read_rows(path)
+  for r in rows[1:]:
+    if r[0] == str(tid):
+      i = r[5].index("|")
+      j = r[5].index("|", i + 1)
+      r[5] = r[5][:j + 1] + f"done~{time.time():.3f}~v0|" + r[5][j + 1:]
+      r[4] = "completed"
+      r[7] = str(int(r[7]) + 1)
+  write_rows(path, rows)
+
+
+def initial_rows():
+  rows = [HEADER, ["1", "", "buffer", "", "active", "owner|start~0|", "minor", "1"]]
+  rows += [[str(t), "", f"ticket-{t}", "", "not_started", "", "", "0"]
+           for t in range(2, N_TICKETS + 2)]
+  return rows
+
+
+# ---- setup ------------------------------------------------------------------
+def setup(variant, name):
+  """Create the server and a seed history; return the server path."""
+  base = WORK / f"{variant}-{name}"
+  if base.exists():
+    # Git's object files are read-only on Windows; make them writable first
+    def unlock(func, path, _):
+      os.chmod(path, stat.S_IWRITE)
+      func(path)
+    shutil.rmtree(base, onexc=unlock)
+  base.mkdir(parents=True)
+  server = base / "server.git"
+  subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(server)], check=True)
+  seed = base / "seed"
+  subprocess.run(["git", "clone", "-q", str(server), str(seed)], check=True,
+                 capture_output=True)
+  configure(seed, base / "driver-seed.log")
+  (seed / ".rwf").mkdir()
+  (seed / ".rwf" / "version.txt").write_text("4.0.0\n")
+  (seed / ".gitattributes").write_text("/.rwf/tickets/*.csv merge=rwf-tickets\n")
+  git(seed, "add", "-A")
+  git(seed, "commit", "-q", "-m", "main: initial")
+  if variant == "code":
+    git(seed, "checkout", "-q", "-b", "issue.1.0--buffer")
+    git(seed, "commit", "-q", "--allow-empty", "-m",
+        "RWF-BRANCH: issue.1.0 RWF-PARENT: main (4.0.0)")
+    (seed / ".rwf" / "tickets").mkdir()
+    write_rows(seed / TICKETS, initial_rows())
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "RWF-TICKETS: issue.1.0.-1.0 (add)")
+    git(seed, "push", "-q", "origin", "main", "issue.1.0--buffer")
+  else:
+    git(seed, "push", "-q", "origin", "main")
+    git(seed, "checkout", "-q", "--orphan", "rwf/UMBRELLA-main")
+    git(seed, "rm", "-q", "-r", "--cached", ".")
+    for p in (".rwf", ".gitattributes"):
+      shutil.rmtree(seed / p, ignore_errors=True) if (seed / p).is_dir() else (seed / p).unlink()
+    (seed / ".rwf" / "tickets").mkdir(parents=True)
+    (seed / ".gitattributes").write_text("/.rwf/tickets/*.csv merge=rwf-tickets\n")
+    write_rows(seed / TICKETS, initial_rows())
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "RWF-TICKETS: 4.0.0 (add)")
+    git(seed, "push", "-q", "origin", "rwf/UMBRELLA-main")
+  return base, server
+
+
+def configure(repo, log):
+  git(repo, "config", "user.name", "bench")
+  git(repo, "config", "user.email", "bench@example.invalid")
+  git(repo, "config", "merge.rwf-tickets.name", "RWF ticket records")
+  git(repo, "config", "merge.rwf-tickets.driver",
+      f"sh {DRIVER} {Path(log).as_posix()} %O %A %B %P")
+  git(repo, "config", "gc.auto", "0")
+
+
+# ---- a worker ---------------------------------------------------------------
+class Worker:
+  def __init__(self, variant, base, server, name):
+    self.variant, self.name = variant, name
+    self.repo = base / name
+    self.log = base / f"driver-{name}.log"
+    self.log.write_text("")
+    subprocess.run(["git", "clone", "-q", str(server), str(self.repo)], check=True,
+                   capture_output=True)
+    configure(self.repo, self.log)
+    self.parent = "issue.1.0--buffer" if variant == "code" else "main"
+    if variant == "orphan":
+      self.rec = base / f"{name}-records"
+      git(self.repo, "worktree", "add", "-q", "-B", "rwf/UMBRELLA-main", str(self.rec),
+          "origin/rwf/UMBRELLA-main")
+    self.stats = {"rejected": 0, "merges": 0, "times": {}}
+    self.offline = False
+
+  def driver_runs(self):
+    return len(self.log.read_text().split())
+
+  def t(self, key, sec):
+    self.stats["times"].setdefault(key, []).append(sec)
+
+  def push(self, repo, *refs):
+    if self.offline:
+      return
+    r = subprocess.run(["git", "-C", str(repo), "push", "-q", "--atomic", "origin", *refs],
+                       capture_output=True, text=True)
+    if r.returncode:
+      self.stats["rejected"] += 1
+      raise Rejected(r.stderr)
+
+  def fetch(self):
+    if not self.offline:
+      git(self.repo, "fetch", "-q", "origin")
+
+  def merge_server(self, repo, branch):
+    """Merge the server's copy of branch into the local one (driver runs)."""
+    self.stats["merges"] += 1
+    r = subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-edit",
+                        f"origin/{branch}"], capture_output=True, text=True)
+    if r.returncode:
+      git(repo, "merge", "--abort", check=False)
+      raise Claimed(r.stderr.strip() or r.stdout.strip())
+
+  # -- start: record the claim, then create the issue branch
+  def start(self, tid):
+    t0 = time.perf_counter()
+    self.fetch()
+    if self.variant == "code":
+      rec, branch = self.repo, self.parent
+      if not self.offline:
+        git(rec, "checkout", "-q", "-B", branch, f"origin/{branch}")
+      else:
+        git(rec, "checkout", "-q", branch)
+    else:
+      rec, branch = self.rec, "rwf/UMBRELLA-main"
+      if not self.offline:
+        git(rec, "reset", "-q", "--hard", f"origin/{branch}")
+    tk_start(rec / TICKETS, tid, self.name)
+    git(rec, "commit", "-q", "-am", f"RWF-TICKETS: x ({'start'} issue.{tid}.0)")
+    t1 = time.perf_counter()
+    self.t("start-local", t1 - t0)
+    self.sync(rec, branch)
+    t2 = time.perf_counter()
+    self.t("start-push", t2 - t1)
+    base = branch if self.variant == "code" else ("main" if self.offline else "origin/main")
+    git(self.repo, "checkout", "-q", "-B", f"issue.{tid}.0--t", base)
+    git(self.repo, "commit", "-q", "--allow-empty", "-m",
+        f"RWF-BRANCH: issue.{tid}.0 RWF-PARENT: x (v)")
+    self.t("start-branch", time.perf_counter() - t2)
+
+  def sync(self, rec, branch):
+    """Push branch; on rejection fetch, merge the server's copy, retry.
+
+    The merge has to happen on `branch` itself, so it is checked out for the
+    merge (in the code variant the worker may be on its issue branch by then)
+    and the previous checkout is restored afterwards.
+    """
+    head = git(rec, "symbolic-ref", "--short", "HEAD").strip()
+    try:
+      while True:
+        try:
+          self.push(rec, branch)
+          return
+        except Rejected:
+          self.fetch()
+          if head != branch:
+            git(rec, "checkout", "-q", branch)
+          self.merge_server(rec, branch)
+    finally:
+      if git(rec, "symbolic-ref", "--short", "HEAD").strip() != head:
+        git(rec, "checkout", "-q", head)
+
+  def code_commit(self, tid):
+    t0 = time.perf_counter()
+    f = self.repo / f"ticket-{tid}.txt"
+    f.write_text(f"ticket {tid}\n")
+    git(self.repo, "add", f.name)
+    git(self.repo, "commit", "-q", "-m", f"ticket {tid} implementation")
+    self.t("code-commit", time.perf_counter() - t0)
+
+  # -- done: PRELIM, done record, landing merge, push
+  def done(self, tid):
+    t0 = time.perf_counter()
+    issue = f"issue.{tid}.0--t"
+    prelim = f"PRELIM-issue.{tid}.0"
+    self.fetch()
+    git(self.repo, "checkout", "-q", "-B", prelim, f"origin/{self.parent}")
+    git(self.repo, "merge", "-q", "--no-ff", "--no-edit", issue)
+    if self.variant == "code":
+      tk_done(self.repo / TICKETS, tid)
+      git(self.repo, "commit", "-q", "-am", f"RWF-TICKETS: issue.{tid}.0.0.0 (done)")
+    else:
+      git(self.rec, "reset", "-q", "--hard", "origin/rwf/UMBRELLA-main")
+      tk_done(self.rec / TICKETS, tid)
+      git(self.rec, "commit", "-q", "-am", f"RWF-TICKETS: issue.{tid}.0.0.0 (done)")
+    self.land(prelim)
+    t1 = time.perf_counter()
+    self.t("done-local", t1 - t0)
+    while True:
+      try:
+        if self.variant == "code":
+          self.push(self.repo, self.parent)
+        else:
+          self.push(self.repo, self.parent, "rwf/UMBRELLA-main")
+        break
+      except Rejected:
+        # reconstruct against the new tip: merge the server's parent into the
+        # PRELIM (and the server's records), then land again
+        self.fetch()
+        git(self.repo, "checkout", "-q", prelim)
+        self.merge_server(self.repo, self.parent)
+        if self.variant == "orphan":
+          self.merge_server(self.rec, "rwf/UMBRELLA-main")
+        self.land(prelim)
+    self.t("done-push", time.perf_counter() - t1)
+    git(self.repo, "branch", "-q", "-D", prelim)
+
+  def land(self, prelim):
+    git(self.repo, "checkout", "-q", "-B", self.parent, f"origin/{self.parent}")
+    git(self.repo, "merge", "-q", "--no-ff", "--no-edit", prelim)
+
+
+def mean(xs):
+  return sum(xs) / len(xs) if xs else 0.0
+
+
+# ---- scenarios --------------------------------------------------------------
+def single(variant):
+  base, server = setup(variant, "single")
+  w = Worker(variant, base, server, "w0")
+  for tid in range(2, 12):
+    w.start(tid); w.code_commit(tid); w.done(tid)
+  return {k: round(mean(v) * 1000) for k, v in w.stats["times"].items()}
+
+
+def concurrent(variant, n, k=5):
+  base, server = setup(variant, f"conc{n}")
+  ws = [Worker(variant, base, server, f"w{i}") for i in range(n)]
+  errors = []
+
+  def run(i, w):
+    try:
+      for j in range(k):
+        tid = 2 + i * k + j
+        w.start(tid); w.code_commit(tid); w.done(tid)
+    except Exception as e:  # report, don't hide
+      errors.append(f"{w.name}: {type(e).__name__}: {e}")
+
+  t0 = time.perf_counter()
+  th = [threading.Thread(target=run, args=(i, w)) for i, w in enumerate(ws)]
+  for x in th: x.start()
+  for x in th: x.join()
+  wall = time.perf_counter() - t0
+  done = verify_done(variant, server)
+  return {"workers": n, "tickets": n * k, "completed": done,
+          "wall_s": round(wall, 1), "per_ticket_s": round(wall / (n * k), 2),
+          "rejected": sum(w.stats["rejected"] for w in ws),
+          "merges": sum(w.stats["merges"] for w in ws),
+          "driver_runs": sum(w.driver_runs() for w in ws),
+          "errors": errors}
+
+
+def verify_done(variant, server):
+  ref = "issue.1.0--buffer" if variant == "code" else "rwf/UMBRELLA-main"
+  text = git(server, "show", f"{ref}:{TICKETS}")
+  return sum(1 for r in csv.reader(io.StringIO(text)) if len(r) > 4 and r[4] == "completed")
+
+
+def contested(variant, n=8):
+  base, server = setup(variant, "contest")
+  ws = [Worker(variant, base, server, f"w{i}") for i in range(n)]
+  ok, lost = [], []
+
+  def run(w):
+    try:
+      w.start(2); ok.append(w.name)
+    except Claimed as e:
+      lost.append(w.name)
+    except Exception as e:
+      lost.append(f"{w.name} ({type(e).__name__})")
+
+  th = [threading.Thread(target=run, args=(w,)) for w in ws]
+  for x in th: x.start()
+  for x in th: x.join()
+  ref = "issue.1.0--buffer" if variant == "code" else "rwf/UMBRELLA-main"
+  row = [r for r in csv.reader(io.StringIO(git(server, "show", f"{ref}:{TICKETS}")))
+         if r[0] == "2"][0]
+  return {"starters": n, "succeeded": len(ok), "refused": len(lost),
+          "rejected_pushes": sum(w.stats["rejected"] for w in ws),
+          "driver_runs": sum(w.driver_runs() for w in ws),
+          "server_claimant": row[5].split("|")[0], "server_claims": row[5].count("start~")}
+
+
+def offline(variant):
+  base, server = setup(variant, "offline")
+  a = Worker(variant, base, server, "a")
+  b = Worker(variant, base, server, "b")
+  out = {}
+  # (a) a starts ticket 2 offline; nobody else touches it; b lands ticket 3
+  a.offline = True
+  a.start(2)
+  b.start(3); b.code_commit(3); b.done(3)
+  a.offline = False
+  rec = a.repo if variant == "code" else a.rec
+  branch = a.parent if variant == "code" else "rwf/UMBRELLA-main"
+  try:
+    a.sync(rec, branch)
+    out["a_untouched"] = f"accepted after {a.stats['rejected']} rejection(s), " \
+                         f"{a.driver_runs()} driver run(s)"
+  except Claimed as e:
+    out["a_untouched"] = f"refused: {e}"
+  # (b) a starts ticket 4 offline; b starts ticket 4 online first
+  r0, d0 = a.stats["rejected"], a.driver_runs()
+  a.offline = True
+  a.start(4)
+  b.start(4)
+  a.offline = False
+  try:
+    a.sync(rec, branch)
+    out["a_conflict"] = "accepted (WRONG: two claimants)"
+  except Claimed as e:
+    out["a_conflict"] = f"refused after {a.stats['rejected'] - r0} rejection(s), " \
+                        f"{a.driver_runs() - d0} driver run(s): {e}"
+  return out
+
+
+def growth(variant, n=300):
+  base, server = setup(variant, "growth")
+  w = Worker(variant, base, server, "w0")
+  t0 = time.perf_counter()
+  for tid in range(2, n + 2):
+    w.start(tid); w.code_commit(tid); w.done(tid)
+  total = time.perf_counter() - t0
+  git(server, "gc", "-q")
+  size = git(server, "count-objects", "-v")
+  kib = sum(int(l.split()[1]) for l in size.splitlines()
+            if l.split(":")[0] in ("size", "size-pack"))
+  def timed(*a, reps=5):
+    t = time.perf_counter()
+    for _ in range(reps): git(server, *a)
+    return round((time.perf_counter() - t) / reps * 1000)
+  ref = "issue.1.0--buffer" if variant == "code" else "rwf/UMBRELLA-main"
+  return {"tickets": n, "total_s": round(total), "per_ticket_s": round(total / n, 2),
+          "server_kib_after_gc": kib,
+          "commits_all": int(git(server, "rev-list", "--all", "--count")),
+          "commits_main_side": int(git(server, "rev-list", "--count",
+                                       "issue.1.0--buffer" if variant == "code" else "main")),
+          "log_all_ms": timed("log", "--all", "--oneline"),
+          "log_graph_all_ms": timed("log", "--all", "--graph", "--oneline"),
+          "read_tickets_ms": timed("show", f"{ref}:{TICKETS}"),
+          "records_history_ms": timed("log", "--oneline", ref, "--", TICKETS)}
+
+
+def main():
+  wanted = sys.argv[1:] or ["single", "concurrent", "contested", "offline", "growth"]
+  results = {}
+  for v in ("code", "orphan"):
+    r = results[v] = {}
+    if "single" in wanted: r["single_ms"] = single(v)
+    if "concurrent" in wanted: r["concurrent"] = [concurrent(v, n) for n in (2, 4, 8)]
+    if "contested" in wanted: r["contested"] = contested(v)
+    if "offline" in wanted: r["offline"] = offline(v)
+    if "growth" in wanted: r["growth"] = growth(v)
+    print(json.dumps({v: r}, indent=1), flush=True)
+  (ROOT / "results.json").write_text(json.dumps(results, indent=1))
+
+
+if __name__ == "__main__":
+  main()
+```
+
+### Results
+
+**Single worker,** 10 tickets in turn, average in milliseconds:
+
+| Step | In code | On `rwf/UMBRELLA-main` |
+| --- | --- | --- |
+| `start`: record the claim locally | 601 | 581 |
+| `start`: push | 665 | 639 |
+| `start`: create the issue branch | 242 | 246 |
+| A code commit | 227 | 218 |
+| `done`: PRELIM, record, landing merge | 1121 | 1189 |
+| `done`: push | 594 | 597 |
+
+**Concurrent workers,** 5 tickets each, all completed without errors:
+
+| Workers | In code: wall time | Rejected pushes | Merges | Driver runs | On `rwf/UMBRELLA-main`: wall time | Rejected pushes | Merges | Driver runs |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 (10 tickets) | 36.9 s | 11 | 11 | 11 | 37.6 s | 11 | 21 | 11 |
+| 4 (20 tickets) | 81.1 s | 66 | 66 | 66 | 85.2 s | 69 | 132 | 69 |
+| 8 (40 tickets) | 229.0 s | 314 | 314 | 314 | 241.4 s | 315 | 602 | 315 |
+
+**Contested start,** 8 workers starting ticket 2 at the same moment, the same
+in both: 1 succeeded and 7 were refused, each after one rejected push and one
+merge-driver run reporting the ownership conflict; the server's record shows
+one claimant and one claim.
+
+**Offline start,** the same in both:
+
+- A starts ticket 2 offline while B lands ticket 3: on reconnecting, A's push
+  is rejected once, the merge driver reconciles the two rows, and the start is
+  accepted.
+- A starts ticket 4 offline while B starts ticket 4 online: on reconnecting,
+  A's push is rejected and the merge driver reports
+  `.rwf/tickets/0-999.csv: ticket 4: ownership conflict`; A's start is
+  refused.
+
+**Growth,** one worker, 300 tickets in turn:
+
+| | In code | On `rwf/UMBRELLA-main` |
+| --- | --- | --- |
+| Total time | 1084 s (3.61 s per ticket) | 1055 s (3.52 s per ticket) |
+| Server size after `git gc` | 677 KiB | 676 KiB |
+| Commits | 1803, all on the code side | 1802: 1201 on the code side, 601 on `rwf/UMBRELLA-main` |
+| `git log --all --oneline` | 89 ms | 66 ms |
+| `git log --all --graph --oneline` | 91 ms | 67 ms |
+| Read `tickets.csv` (`git show`) | 60 ms | 43 ms |
+| History of `tickets.csv` | 85 ms | 61 ms |
+
+**Conclusion:** performance does not decide between the two. A single worker
+takes about 3.5 s per ticket in both, almost all of it Git process start-up on
+Windows. Under concurrent workers both have the same rejected pushes and
+merge-driver runs; the `rwf/UMBRELLA-main` variant is 2–5% slower because a
+retried `done` merges both `main` and the records. Both degrade the same way
+when many workers push at once, since every `start` and `done` goes through
+one shared branch (the buffer, or `rwf/UMBRELLA-main`): with 8 workers the
+total rate was lower than one worker's. The benchmark compresses a ticket's
+life into seconds; with hours between `start` and `done`, and landings going
+through the queue one at a time, collisions should be rare in real use.
+Contested and offline starts behave correctly and identically. Repository
+size is the same, and reads take under 0.1 s in both. The choice rests on
+other grounds, such as familiarity and security.
 
 ## GitHub: Delayed Execution With an Environment Wait Timer
 

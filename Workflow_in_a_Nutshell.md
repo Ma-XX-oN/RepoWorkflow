@@ -8,6 +8,10 @@ server, such as `660`, or a placeholder for a ticket that is not on the server,
 such as `660.A` (see [Placeholders](#placeholders)). Where only one kind is
 meant, the text says so.
 
+- [Branching Models](#branching-models)
+  - [The `develop` Branch](#the-develop-branch)
+  - [Publishing](#publishing)
+  - [Switching Models](#switching-models)
 - [Files](#files)
   - [Branch Names](#branch-names)
   - [Claimant](#claimant)
@@ -19,6 +23,7 @@ meant, the text says so.
   - [Ticket Records](#ticket-records)
     - [Layout](#layout)
     - [Interface](#interface)
+    - [Where the Records Live](#where-the-records-live)
     - [Ordering and Merging](#ordering-and-merging)
   - [Merge Drivers](#merge-drivers)
   - [Ticket Synchronization](#ticket-synchronization)
@@ -56,6 +61,101 @@ meant, the text says so.
   - [Version Commands](#version-commands)
   - [Running Tests](#running-tests)
   - [Merging to Parent](#merging-to-parent)
+- [Commit Messages](#commit-messages)
+
+## Branching Models
+
+A repository uses one of two branching models, chosen with
+`rwf init repo --flow` (see [Repository Adapter Scripts](#repository-adapter-scripts)):
+
+| | `continuous` (the default) | `develop` |
+| --- | --- | --- |
+| Top parent of tickets | `main` | `develop` (see [The `develop` Branch](#the-develop-branch)) |
+| What changes `main` | Each ticket under `main` landing, through `kickstart` or a local `done` | Only `rwf publish`, run by the repository owner (see [Publishing](#publishing)) |
+| Ticket records | Only on `rwf/UMBRELLA-main` | In the code, on the code branches |
+| `bump-ver` | Used when a ticket lands on `main` | Not used; `rwf publish` takes the bump |
+
+In both, a ticket's `start` never commits to `main`, so `main` can be
+protected by the Git host.
+
+- **`continuous`** lands every ticket whose tests pass, and keeps ticket-record
+  commits out of the code's history. `main`'s protection has to let RWF's
+  landings through: the CI's identity, and whoever is permitted a local
+  `done` into `main`.
+- **`develop`** is git-flow's development branch. Tickets land on `develop`,
+  and `main` changes only when the owner publishes, so `main` can be
+  restricted to the owner. The ticket records travel with the code, so a
+  checkout of old code shows them as they were.
+
+Where the records live, and where each change to them is committed, is under
+[Where the Records Live](#where-the-records-live).
+
+### The `develop` Branch
+
+`develop` exists only in the `develop` model. Like `main`, it is not a
+ticket: it has no row in the ticket records and no ticket on the ticket
+server, and `develop` is its own key. Its UMBRELLA branch is
+`rwf/UMBRELLA-develop`, which, like `rwf/UMBRELLA-main`, is never deleted (see
+[Umbrella Branches](#umbrella-branches)).
+
+`rwf init repo --flow develop` creates `develop` from `main`, starting with the
+identity commit `RWF-BRANCH: develop RWF-PARENT: main (<main's version>)` (see
+[Parent Identity](#parent-identity)). Tickets that would otherwise have `main`
+as their parent have `develop` instead.
+
+`develop`'s version is `X.Y.Z-develop.0.R.0`, read as an issue branch's would
+be with `develop` in place of `issue.<P>` (see
+[Tests and Versioning](#tests-and-versioning)):
+
+| Part | Meaning |
+| --- | --- |
+| `X.Y.Z` | The last published version, the version on `main`. |
+| `0` (the `Q` place) | Always 0: `develop` has no rounds, and `X.Y.Z` already changes at every publish. Kept so the version has the same shape as any other. |
+| `R` | The landings on `develop` since the last publish. |
+| `0` (the `S` place) | Always 0: `develop`'s parent, `main`, only moves when `develop` itself is published, so `develop` is never reintegrated onto a moved parent. Kept for the same reason. |
+
+A landing on `develop` sets its version with `version next-parent`, as for any
+umbrella (`R+1`). After a publish, `develop`'s `version.txt` holds the
+published `X.Y.Z` alone, which `version current` reads as
+`X.Y.Z-develop.0.-1.0`, so the next landing gives `R` = 0.
+
+### Publishing
+
+```text
+rwf publish (patch|minor|major)
+```
+
+`rwf publish` releases `develop` to `main`. Only the repository owner, the
+claimant in `.rwf/repo/owner.txt`, may run it, and only in the `develop`
+model. It:
+
+1. Sets `develop`'s version to `main`'s version incremented by the given
+   bump, as `X.Y.Z` alone, and commits it with
+   `RWF-VERSION: umbrella next (<develop's version> into <main's version>)`.
+2. Merges `develop` into `main`, with `main` as the first parent and Git's
+   default merge message (see [Commit Messages](#commit-messages)).
+3. Tags the merge `vX.Y.Z`.
+4. Pushes `main`, `develop` and the tag in one atomic push.
+
+### Switching Models
+
+A repository starts in the `continuous` model unless `rwf init repo` is given
+`--flow develop`. Running `rwf init repo --flow develop` on a `continuous`
+repository switches it once:
+
+1. It refuses if any ticket whose parent is `main` is `active`, since its
+   identity commit names `main` as the parent and cannot change. Those
+   tickets finish first; new work then starts under `develop`.
+2. It creates `develop` (see [The `develop` Branch](#the-develop-branch)) and
+   `rwf/UMBRELLA-develop`.
+3. It copies the ticket records from `rwf/UMBRELLA-main` into the code on
+   `develop`, in one `RWF-TICKETS` commit.
+
+The model is not stored anywhere: a repository is in the `develop` model when
+its `rwf/UMBRELLA-develop` branch exists, as a ticket is an umbrella when its
+UMBRELLA branch exists. The records' earlier history stays on `rwf/UMBRELLA-main`, linked to the code
+by the version in each `RWF-TICKETS` message (see
+[Commit Messages](#commit-messages)).
 
 ## Files
 
@@ -66,7 +166,7 @@ worktree-local files.
 <repository>/
 ├── .rwf/
 │   ├── version.txt
-│   ├── tickets/
+│   ├── tickets/                     (develop model only)
 │   │   └── <id-range>.csv
 │   ├── umbrellas/
 │   │   ├── <ticket-id>.md
@@ -104,8 +204,10 @@ worktree-local files.
         └── GitHub_privateReg/
             └── ci
 
-UMBRELLA-<parent-key>             (orphan branch, one per merge destination)
+rwf/UMBRELLA-<parent-key>         (orphan branch, one per merge destination)
 └── .rwf/
+    ├── tickets/                     (rwf/UMBRELLA-main, continuous model only)
+    │   └── <id-range>.csv
     ├── merge-authorise.csv
     ├── cmd-clean/
     │   └── <CMD-branch>
@@ -137,7 +239,7 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | File | Purpose |
 | --- | --- |
 | `.rwf/version.txt` | The definitive repository version, one line, read and written only through `RepoWorkflow/version`. See [Version commands](#version-commands). |
-| `.rwf/tickets/<id-range>.csv` | Ticket records, one file per range of 1,000 ticket numbers, read and written only through `RepoWorkflow/tickets`. See [Ticket records](#ticket-records) for the layout. In this document, `tickets.csv` means these files collectively. |
+| `.rwf/tickets/<id-range>.csv` | Ticket records, one file per range of 1,000 ticket numbers, read and written only through `RepoWorkflow/tickets`: on the code branches in the `develop` model, and only on `rwf/UMBRELLA-main` in the `continuous` model. See [Ticket records](#ticket-records) for the layout. In this document, `tickets.csv` means these files collectively. |
 | `.rwf/umbrellas/<ticket-id>.md` | Breakdown of a ticket into child tickets. Kept for as long as any of its placeholders remains; placeholders may be permanent. See [Breaking down a ticket](#breaking-down-a-ticket). |
 | `.rwf/umbrellas/to-tickets/<ticket-id>.md` | A breakdown file whose conversion into tickets is pending; finished by a later `to-tickets` or `done --remote`. See [Creating the tickets](#creating-the-tickets). |
 | `.rwf/repo/*` | Repository adapter scripts and the repository owner. See [Repository adapter scripts](#repository-adapter-scripts). |
@@ -152,7 +254,7 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
 | `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
 | `.rwf/ci/test-results/<id-range>/<test-id>.md` | The latest result of each test for the branch's current code, one file per test, in ranges of 1,000 ticket numbers taken from the test's ID. Earlier results are in Git history. See [Testing](#testing). |
-| `UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination. See [Umbrella branches](#umbrella-branches). |
+| `rwf/UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination; in the `continuous` model, `rwf/UMBRELLA-main` also holds the ticket records. See [Umbrella branches](#umbrella-branches). |
 | `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
 | `RepoWorkflow/version` | The only interface for reading and changing `.rwf/version.txt`. See [Version commands](#version-commands). |
 | `<git-common-dir>/rwf/locks/<parent-key>.lock` | Lock file for local `done` into that parent, shared by all worktrees in the clone. See [Done](#done). |
@@ -193,10 +295,26 @@ to the new title: locally with `git branch -m`, and on the server by the next
 needs no adapter and works on any host. Renaming changes no commit.
 
 Everything that refers to a branch uses its stable key, never the full name:
-identity commits, `UMBRELLA-<parent-key>`, `CMD-<cmd-number>-<source-key>`, `PAUSE-<issue-key>`
+identity commits, `rwf/UMBRELLA-<parent-key>`, `CMD-<cmd-number>-<source-key>`, `PAUSE-<issue-key>`
 and `ABORT-<issue-key>` branches,
-`last-paused.txt` entries and queue entries. `main` is its own key. A PRELIM
-branch is named after the ticket's version instead (see [Done](#done)).
+`last-paused.txt` entries and queue entries. `main` and `develop` are their own
+keys. A PRELIM branch is named after the ticket's version instead (see
+[Done](#done)).
+
+The UMBRELLA branches are under `rwf/` (`rwf/UMBRELLA-…`) because they are
+orphans: they share no history with the code and hold only RWF's own state
+(see [Umbrella Branches](#umbrella-branches)). They are still ordinary
+branches, so a default clone fetches them, and a Git host's rule on `rwf/**`
+can protect them all, for example against deletion. Every other branch RWF
+uses starts from the code's history and is not under `rwf/`: issue, PRELIM
+and `develop` branches, a CMD branch (which starts at its source branch's
+tip), and a PAUSE or ABORT branch (which starts at the issue branch's tip and
+holds stored work).
+
+When a ticket completes, its PRELIM branches are retired: their names are
+deleted, and nothing else. Their commits stay in the history, reachable
+through the landing merge, and the landing merge's message still names the
+PRELIM (see [Commit Messages](#commit-messages)).
 
 ### Claimant
 
@@ -253,14 +371,19 @@ rwf start <ticket-id> [<addendum>] [--claimant <claimant>] [--reopen]
 the claimant and the time the work started in the ticket's `claim-history`
 column (see [Ticket records](#ticket-records)).
 
-The normal prescribed issue branch is the claim boundary. A worker checks the
-claim, records this identity in that branch's `tickets.csv`,
-and publishes the branch using atomic create-if-absent semantics. Competing
-creation of the same branch must not overwrite the winner. Updates to an
-existing claim use its expected previous branch tip. `start` fails if the
-branch already exists; an existing branch is re-entered with `resume`, and
-another worker's claim is taken over only with `reclaim` (see
-[Ticket commands](#ticket-commands)).
+The claim is the `start` recorded in the ticket records, committed and pushed
+before the issue branch is made: on the parent in the `develop` model, or on
+`rwf/UMBRELLA-main` in the `continuous` model (see
+[Where the Records Live](#where-the-records-live)). The push is a
+compare-and-swap: if someone else changed the records first, it is rejected,
+the server's copy is fetched and merged with the merge driver, and the push is
+retried; if the merge finds the ticket already claimed, the `start` is refused
+(see [Ordering and Merging](#ordering-and-merging)). The issue branch is then
+made from the parent and published using atomic create-if-absent semantics,
+so competing creation of the same branch cannot overwrite the winner either.
+`start` fails if the branch already exists; an existing branch is re-entered
+with `resume`, and another worker's claim is taken over only with `reclaim`
+(see [Ticket commands](#ticket-commands)).
 
 `start --reopen` starts a new round of a completed ticket. It fails if the
 ticket has never been started or is not `completed`. The new round is the
@@ -302,26 +425,30 @@ options.
 ### Parent Identity
 
 `start` creates the issue branch from the current branch. The first commit on
-the new branch is an empty identity commit whose message contains:
+the new branch is an empty identity commit whose message is:
 
 ```text
-RWF-Branch: <issue-branch-key>
-RWF-Parent: <parent-branch-key>
+RWF-BRANCH: <issue-branch-key> RWF-PARENT: <parent-branch-key> (<parent's version>)
 ```
 
-Both values are stable keys (see [Branch names](#branch-names)), so renaming
-a branch for a title change does not affect them. Git does not record which
-branch a branch was created from, so RWF recovers the parent from this commit:
-walk the branch's first-parent history and read `RWF-Parent` from the identity
-commit whose `RWF-Branch` equals the branch's key.
+for example `RWF-BRANCH: issue.9.0 RWF-PARENT: issue.5.0 (4.0.0-issue.5.0.-1.0)`.
+`<parent's version>` is what `version current` prints on the parent at the
+branch point (see [Version commands](#version-commands)). Both keys are stable
+keys (see [Branch names](#branch-names)), so renaming a branch for a title
+change does not affect them. Git does not record which branch a branch was
+created from, so RWF recovers the parent from this commit: walk the branch's
+first-parent history and read `RWF-PARENT` from the identity commit whose
+`RWF-BRANCH` equals the branch's key.
 If the ticket has an `alias`, the identity commit may name the branch by its
 placeholder instead (see [Breaking down a ticket](#breaking-down-a-ticket)).
 The identity commit's first parent is the exact commit the branch was created
 from. Missing, duplicate or malformed identity commits fail rather than guess.
 
 A ticket's parent is always its nearest enclosing umbrella, never the ticket
-that depends on it. A ticket that is not part of an umbrella has `main` as its
-parent. A nested umbrella's parent is its own enclosing umbrella.
+that depends on it. A ticket that is not part of an umbrella has the top
+parent as its parent: `main` in the `continuous` model, `develop` in the
+`develop` model (see [Branching Models](#branching-models)). A nested
+umbrella's parent is its own enclosing umbrella.
 Dependencies between tickets in the same umbrella only control the order in
 which they become eligible to start; they never make one ticket the parent of
 another.
@@ -338,7 +465,9 @@ can be rearranged or the dependency lifted to the level where they meet.
 The `bump-ver` column holds `patch`, `minor` or `major`: how the stable version
 is incremented when the ticket merges into `main`. It is only relevant to
 tickets whose parent is `main`; a child merging into an umbrella never merges
-into `main` itself, so its `bump-ver` is ignored and may be blank. On the ticket
+into `main` itself, so its `bump-ver` is ignored and may be blank. In the
+`develop` model no ticket's parent is `main`, so `bump-ver` is never used;
+`rwf publish` is given the bump instead (see [Publishing](#publishing)). On the ticket
 server it is recorded as a label (for example `bump-ver:minor`). The server is
 authoritative: `from-tickets` pulls it, and `to-tickets` never pushes it. As
 with any field, a change to a claimed ticket is only accepted with the
@@ -513,8 +642,8 @@ tickets update (<id> <alias> <title> <dependencies> <bump-ver>)... [--override]
 - `add` creates records with state `not_started`, an empty claimant and
   revision 0. The whole batch is validated first (duplicate IDs, unknown
   dependencies, cycles); if any record is invalid, none are added.
-- `start` adds a new triple to the current branch's ticket, with the current
-  UTC time, enforcing the same rules as the `rwf` command of that name (see
+- `start` adds a new triple to the ticket being started, resumed or
+  reclaimed, with the current UTC time, enforcing the same rules as the `rwf` command of that name (see
   [Ticket commands](#ticket-commands)). `<claimant>` is defined under
   [Claimant](#claimant). It fails if the newest triple
   is still open or `<claimant>` is empty.
@@ -548,6 +677,47 @@ RWF commands map onto these operations:
 | `done` | `tickets stop done` |
 | `umbrella make` | `tickets add` |
 | `issue … from-tickets` | `tickets update` |
+
+#### Where the Records Live
+
+Every change to the records is its own commit,
+`RWF-TICKETS: <last-issue-version> (<ticket-op>)`, or
+`RWF-TICKETS: <last-umbrella-version> (<ticket-op>)` for a `start` or `reopen`,
+where `<ticket-op>` names the change (see [Commit Messages](#commit-messages)). Where the records live, and so where
+those commits are made, depends on the branching model (see
+[Branching Models](#branching-models)):
+
+| Change | `<ticket-op>` | `develop` model: records in the code | `continuous` model: records on `rwf/UMBRELLA-main` |
+| --- | --- | --- | --- |
+| `start`, `start --reopen` | `start <issue-key>`, `reopen <issue-key>` | On the parent, before the issue branch is made from it, so the new branch carries the record | On `rwf/UMBRELLA-main` |
+| `resume`, `reclaim`, `pause`, `abort` | `resume`, `reclaim`, `pause`, `abort` | On the issue branch | On `rwf/UMBRELLA-main` |
+| `done` | `done` | On the PRELIM that lands, so the record arrives with the landing merge | On `rwf/UMBRELLA-main`, pushed in the same atomic push as the landing |
+| `umbrella make` | `add`: all the children it adds, with the breakdown file `.rwf/umbrellas/<ticket-id>.md` | One commit on the umbrella's branch, holding the new records and the breakdown file | Two commits with the same message, in dependency order: the breakdown file on the umbrella's branch first, then the records on `rwf/UMBRELLA-main` |
+| Preparing a conversion of placeholders into tickets (see [Creating the Tickets](#creating-the-tickets)) | `preconvert`: only the breakdown files change | One commit on the umbrella's branch | One commit on the umbrella's branch |
+| Converting placeholders into tickets (see [Creating the Tickets](#creating-the-tickets)) | `convert`: one per conversion run, for every ID it replaced, with the changed `.rwf/umbrellas/**/*.md` files | One commit on the umbrella's branch, holding the updated records and breakdown files | Two commits with the same message, in dependency order: the records on `rwf/UMBRELLA-main` first, then the breakdown files on the umbrella's branch |
+| `from-tickets` | `update` | On the current branch | On `rwf/UMBRELLA-main` |
+| Switching to `develop` | `migrate` | On `develop` (see [Switching Models](#switching-models)) | — |
+
+The version, with the branch's addendum, links the record to that branch's
+tags: the ticket's own version for its own changes, and the parent's for a
+`start` or `reopen`, since the ticket's branch doesn't exist yet, for example
+`RWF-TICKETS: issue.5.0.-1.0 (start issue.9.0)`.
+
+When one change needs commits on more than one branch, they are made in
+dependency order: what is depended on first, what depends on it afterwards.
+The side that defines the IDs comes first: the breakdown file defines a new
+breakdown's placeholders, and the ticket server's numbers reach the records
+before the breakdown files that use them. So even a state seen halfway, for
+example by someone fetching between the two, never refers to something that
+isn't there yet. RWF still pushes such commits together (see
+[Pushing and Pulling](#pushing-and-pulling)).
+
+In the `continuous` model, `rwf/UMBRELLA-main` is pushed with a
+compare-and-swap, like the queue (see [PRELIM Queue](#prelim-queue)). A
+rejected push is followed by a fetch and a merge of the server's copy with the
+merge driver, and the push is retried; an ownership conflict refuses the
+change. The records are read from the local `rwf/UMBRELLA-main`, fetched first
+when possible.
 
 #### Ordering and Merging
 
@@ -583,7 +753,9 @@ the ticket, the offline work cannot be integrated as that ticket's work.
 ### Merge Drivers
 
 The ticket files are merged by RWF's own Git merge driver. `rwf init` writes
-the committed `.gitattributes` entry naming it:
+the committed `.gitattributes` entry naming it, on the branches that hold the
+records: the code branches in the `develop` model, `rwf/UMBRELLA-main` in the
+`continuous` model:
 
 ```text
 /.rwf/tickets/*.csv                  merge=rwf-tickets
@@ -706,7 +878,7 @@ repository/provider-specific work:
 | `.rwf/repo/tracker` | All ticket-server operations: read, list, create, update and comment on tickets, and synchronize titles, dependencies, `bump-ver` labels and state with `tickets.csv`. Nothing more. The GitHub implementation's limits are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md). |
 | `.rwf/repo/version-update` | Copies the version in `.rwf/version.txt` into the repository's own files, as appropriate for the repository. `.rwf/version.txt` is definitive; a repository that keeps no version in its own files does nothing here. It never commits, never moves `HEAD` or any ref, and leaves nothing changed on failure. Installed from a default Python script (see [Version Update Script](#version-update-script)). See [Version commands](#version-commands). |
 | `.rwf/repo/contact` | `contact <ticket-id> <claimant>...` notifies those claimants about that ticket, with the message read from stdin. See [Contact Adapter](#contact-adapter). |
-| `.rwf/repo/owner.txt` | Not a script: contains the claimant identity of the repository owner, who is contacted for merges into `main`. |
+| `.rwf/repo/owner.txt` | Not a script: contains the claimant identity of the repository owner, who is contacted for merges into `main` and, in the `develop` model, is the only one who may run `rwf publish`. |
 
 Branch updates need no adapter: a push of a merge result to the parent is
 rejected by Git unless it fast-forwards the parent's current tip.
@@ -724,11 +896,15 @@ RepoWorkflow ships example adapters for each supported host under
 Adapters are installed with:
 
 ```text
-rwf init repo [--owner <claimant>] [--edit-version-update] [<host> [--change] [--ci|--tracker|--contact]...]...
+rwf init repo [--owner <claimant>] [--edit-version-update] [--flow continuous|develop] [<host> [--change] [--ci|--tracker|--contact]...]...
 ```
 
 where each `<host>` is a directory under `RepoWorkflow/repo/`, and:
 
+- `--flow` chooses the branching model (see
+  [Branching Models](#branching-models)). The default, on first
+  initialization, is `continuous`. `--flow develop` on a `continuous`
+  repository switches it, once (see [Switching Models](#switching-models)).
 - `--ci`, `--tracker` and `--contact` after a host take only those adapters
   from it; a host with none of them supplies all its adapters. For example,
   `rwf init repo GitHub GitHub_privateReg --ci` takes the tracker and contact
@@ -930,15 +1106,18 @@ Agents working on separate machines merge through the server.
 Both forms first run these checks:
 
 1. If the parent is `main`, fail loudly if the ticket's `bump-ver` is blank.
-2. Check the ticket's state in `tickets.csv` at destination parent tip A.
-   If the ticket is already completed, report an error and stop.
+2. Check the ticket's state in the ticket records: at destination parent tip A
+   in the `develop` model, or on `rwf/UMBRELLA-main` in the `continuous` model
+   (see [Where the Records Live](#where-the-records-live)). If the ticket is
+   already completed, report an error and stop.
 3. Check that the ticket's claimant is authorised to merge into the parent by
    the parent's `merge-authorise.csv` (see [Umbrella branches](#umbrella-branches)).
    If not, fail with an error and contact the parent branch's claimant, or the
-   repository owner when the parent is `main`. Nothing is queued or held. Once
-   `merge-authorise.csv` is updated, running `done` again is accepted.
-4. Check that the ticket's dependencies are `completed` in the parent's
-   `tickets.csv`.
+   repository owner when the parent is `main` or `develop`. Nothing is queued
+   or held. Once `merge-authorise.csv` is updated, running `done` again is
+   accepted.
+4. Check that the ticket's dependencies are `completed` in the same ticket
+   records.
 
 ### Local and Remote Done
 
@@ -1003,11 +1182,16 @@ first PRELIM, or on the latest PRELIM otherwise:
       1. Copy `version.txt` and `.rwf/ci/test-results/` from the parent's
          current tip to the current branch, replacing the branch's own.
       2. Execute `version-update`.
-      3. Commit with the message `RWF-VERSION`, unless no change is detected.
+      3. Commit with the message
+         `RWF-VERSION: umbrella align (from <last-issue-version>)`, where
+         `<last-issue-version>` is what `version current` printed before
+         step 8.1, with the branch's addendum (see
+         [Commit Messages](#commit-messages)), unless no change is detected.
 2. Create the branch with the `PrelimBranch` name, merging with the parent's
    new tip if it is different from where the current branch was branched
    from. When merging, the PRELIM starts at the parent's tip and merges in the
-   current branch, so the parent is its first parent.
+   current branch, so the parent is its first parent. The merge keeps Git's
+   default message (see [Commit Messages](#commit-messages)).
 
 Because both sides of the merge carry the parent's version, the merge only
 conflicts where the code does. The ticket's own version is set again when its
@@ -1118,7 +1302,10 @@ provides this atomic check and update through `git update-ref
 refs/heads/<parent> <C> <A>`. On the server, the parent and its `UMBRELLA`
 branch are published together in one `git push --atomic`, each with
 `--force-with-lease` on the tip it was built from: either both advance or
-neither does. If another integration advances the parent, recheck the
+neither does. In the `continuous` model the same push also carries
+`rwf/UMBRELLA-main` with the ticket's `done` record (see
+[Where the Records Live](#where-the-records-live)), so the landing and its
+record arrive together or not at all. If another integration advances the parent, recheck the
 destination ticket state, reconstruct against its new tip and rerun the
 invalidated tests before retrying.
 Never merge first and roll back afterward. Local completion must also respect
@@ -1173,8 +1360,8 @@ A ticket authorised by the parent's `merge-authorise.csv` (see step 3 of
 `rwf push` and `rwf done --remote`, provided the parent's queue is empty (see
 [Local and Remote Done](#local-and-remote-done)).
 
-After successful integration, retire the ticket's PRELIM branches, delete the
-CMD branches whose source is the ticket's issue or PRELIM branches, and retain
+After successful integration, retire the ticket's PRELIM branches (delete
+their names; see [Branch Names](#branch-names)), delete the CMD branches whose source is the ticket's issue or PRELIM branches, and retain
 test evidence in repository history. The CMD branch running the current `done
 --remote` is kept so `rwf remote-status` can still read its result, and is
 recorded for deletion as per the cleanup rules (see [CMD Branch
@@ -1203,19 +1390,25 @@ This is the only reason a further `rwf done --remote` is needed.
 ## Umbrella Branches
 
 Every merge destination (parent branch) has an orphan branch named
-`UMBRELLA-<parent-key>`. Being an orphan, it shares no history with the
+`rwf/UMBRELLA-<parent-key>`. Being an orphan, it shares no history with the
 code and can never be merged into it. `main` is treated as an implicit
-umbrella and has `UMBRELLA-main`.
+umbrella and has `rwf/UMBRELLA-main`; in the `develop` model, so is `develop`,
+with `rwf/UMBRELLA-develop`. In the `continuous` model, `rwf/UMBRELLA-main`
+also holds the ticket records (see
+[Where the Records Live](#where-the-records-live)).
 
 A ticket becomes an umbrella when `rwf umbrella make` creates its UMBRELLA
 branch (see [Breaking down a ticket](#breaking-down-a-ticket)); the existence
-of that branch is the only record that the ticket is an umbrella. `rwf init`
-creates `UMBRELLA-main`. Both use atomic create-if-absent.
+of that branch is the only record that the ticket is an umbrella. RWF's
+initialisation always creates `rwf/UMBRELLA-main`. `rwf/UMBRELLA-develop` is
+created only when the `develop` model is set up, by
+`rwf init repo --flow develop`. All use atomic create-if-absent.
 
 When the umbrella ticket itself completes, its `done` errors if anything remains
 in its queue. Otherwise it cleans up its tickets' CMD branches as per the
 cleanup rules (see [CMD Branch Cleanup](#cmd-branch-cleanup)) and then deletes
-its UMBRELLA branch. `UMBRELLA-main` is never deleted.
+its UMBRELLA branch. `rwf/UMBRELLA-main` and `rwf/UMBRELLA-develop` are never
+deleted.
 
 An UMBRELLA branch whose name contains a placeholder is renamed when the
 placeholder is replaced by a ticket ID, along with the ticket's own branches,
@@ -1297,7 +1490,8 @@ anyone or setting up a timeout. The "local" branches below are taken by local
 `done`, which runs step 4 on its own ticket.
 
 1. If `waiting/` is not empty, move every entry whose dependencies are now
-   `completed` in the parent's `tickets.csv` to `queued/`.
+   `completed` in the ticket records (see
+   [Where the Records Live](#where-the-records-live)) to `queued/`.
 2. If `active/` is not empty and the active PRELIM is waiting on manual
    tests:
    1. If its manual results are complete, cancel its timeout action with
@@ -1328,10 +1522,15 @@ anyone or setting up a timeout. The "local" branches below are taken by local
         go to step 3.
    5. If all tests passed (`succeeded` or `skip-as-succeeded`), the PRELIM
       has been tagged by step 4 of [Running Tests](#running-tests). Then:
-      1. Record the ticket as `completed` with `tickets stop done`.
+      1. Record the ticket as `completed` with `tickets stop done`, as an
+         `RWF-TICKETS: <last-issue-version> (done)` commit (see
+         [Where the Records Live](#where-the-records-live)).
       2. Set the version with `version next-parent [<bump-ver>]`.
-      3. Merge. On the server this is one atomic push of the parent and the
-         `UMBRELLA` branch, which also removes the entry from `active/`.
+      3. Merge, keeping Git's default merge message (see
+         [Commit Messages](#commit-messages)). On the server this is one
+         atomic push of the parent and the `UMBRELLA` branch, and in the
+         `continuous` model `rwf/UMBRELLA-main`, which also removes the entry
+         from `active/`.
       4. Tag the merge with the new version, adding `-CI-SKIP` if needed.
       5. Locally, stop. Otherwise, go to step 1, since the merge may have
          released `waiting/` entries.
@@ -1349,13 +1548,14 @@ active one, or is no longer waiting on manual tests, it does nothing.
 ### CMD Branch Cleanup
 
 `.rwf/cmd-clean/` on an UMBRELLA branch holds one empty file per completed
-ticket of that umbrella, named after the ticket's last CMD branch: the one that
-ran its `done --remote`. `done` deletes the ticket's other CMD branches and
-keeps that one so that `rwf remote-status` can still read its result. The
-UMBRELLA is responsible for deleting it: before an UMBRELLA branch is deleted,
-every branch listed there is deleted. For `UMBRELLA-main`, which is never
-deleted, a daily scheduled CI job deletes listed CMD branches older than 30
-days, measured from the commit that added the entry, and removes their entries.
+ticket of that umbrella, named after the ticket's last CMD branch: the one
+that ran its `done --remote`. `done` deletes the
+ticket's other CMD branches and keeps that one so that `rwf remote-status`
+can still read its result. The UMBRELLA is responsible for deleting it: before
+an UMBRELLA branch is deleted, every branch listed there is deleted. For
+`rwf/UMBRELLA-main` and `rwf/UMBRELLA-develop`, which are never deleted, the
+same daily scheduled CI job deletes listed CMD branches older than 30 days,
+measured from the commit that added the entry, and removes their entries.
 
 ## Breaking Down a Ticket
 
@@ -1561,8 +1761,9 @@ given (see [Ticket synchronization](#ticket-synchronization)):
 
 1. In each affected breakdown file, mark the heading of every placeholder being
    converted as `## Node <id> - converting to ticket`, move the file from
-   `.rwf/umbrellas/` to `.rwf/umbrellas/to-tickets/`, and commit, before any
-   ticket is created.
+   `.rwf/umbrellas/` to `.rwf/umbrellas/to-tickets/`, and commit it as
+   `RWF-TICKETS: <last-issue-version> (preconvert)`, before any ticket is
+   created.
 2. Create the tickets in bulk through `.rwf/repo/tracker`. For each node:
    - Created: replace its placeholder with the ticket ID in the file, in
      `tickets.csv` and in the umbrella's `merge-authorise.csv`, and remove the
@@ -1581,7 +1782,11 @@ given (see [Ticket synchronization](#ticket-synchronization)):
      `.rwf/umbrellas/`;
    - any node still marked: leave it there.
 
-   Commit.
+   Commit the changed records and breakdown files as
+   `RWF-TICKETS: <last-issue-version> (convert)`: one commit in the `develop`
+   model; in the `continuous` model, the records on `rwf/UMBRELLA-main` first
+   and the breakdown files on the umbrella's branch second (see
+   [Where the Records Live](#where-the-records-live)).
 
 A file left in `.rwf/umbrellas/to-tickets/` has a conversion still pending,
 for example because the tracker was unreachable or a limit was reached. A
@@ -1634,14 +1839,22 @@ Nothing is pushed unless told to, so RWF commands work without a connection.
 These commands exchange RWF's state with the server, which plain Git commands
 would miss or handle without RWF's protection:
 
-- `rwf push` pushes the current branch, its parent, the `UMBRELLA-` branch of
-  each, their `v<version>…` tags, and the deletion of the server branches of
-  completed tickets. It never pushes `PAUSE-` or `ABORT-` branches; only
+- `rwf push` pushes the current branch, its parent, the `rwf/UMBRELLA-` branch of
+  each, their `v<version>…` tags, and the deletion of the server names of
+  retired PRELIM branches (see [Branch Names](#branch-names)). In the
+  `continuous` model it also pushes `rwf/UMBRELLA-main`, which holds the ticket
+  records. It never pushes `PAUSE-` or `ABORT-` branches; only
   `pause --push` and `abort --push` do (see [Pausing a Ticket](#pausing-a-ticket)).
+  Commits that belong together, such as a landing with its `done` record, or
+  an `add` or `convert` whose records and breakdown files are on different
+  branches, are pushed in one `git push --atomic`. Unrelated branches are
+  pushed separately, so that one rejected branch does not hold back the
+  others.
 - `rwf fetch` fetches the same branches and tags.
-- `rwf pull` updates the current branch and its parent from the server, after
-  checking the merge drivers (see [Merge drivers](#merge-drivers)). A plain
-  `git pull` is not protected by that check.
+- `rwf pull` updates the current branch and its parent, and in the
+  `continuous` model `rwf/UMBRELLA-main`, from the server, after checking the
+  merge drivers (see [Merge drivers](#merge-drivers)). A plain `git pull` is
+  not protected by that check.
 
 ## Remote Commands
 
@@ -1745,7 +1958,7 @@ Every test gets an explicit result:
 | `failed` | Ran and failed. |
 | `skip-as-succeeded` | Not run, and treated as passed. |
 | `skip-as-failed` | Not run, and treated as failed. Tests not run because of `--stop-on-fail` get this result. |
-| `incomplete` | Could not run, for example because of a parse, build or infrastructure failure. Recorded on the server only. |
+| `incomplete` | Could not run, for example because of a parse, build or infrastructure failure. Recorded only by runs on the server, which write a result file for it like any other result; a local run reports it and records nothing. |
 
 Not having run is evidence, so a skipped test is recorded, never omitted. The
 newest result for each test decides, so a test recorded as `skip-as-failed`
@@ -1762,7 +1975,7 @@ supply:
 
 | Field | Contents |
 | --- | --- |
-| `result:` | `succeeded`, `failed`, `skip-as-succeeded` or `skip-as-failed`. |
+| `result:` | `succeeded`, `failed`, `skip-as-succeeded` or `skip-as-failed`; or `incomplete`, from runs on the server only. |
 | `tester:` | The [claimant](#claimant) who ran the test, which may differ from the commit's author. |
 | `machine:` | The `--machine <info>` given, or the host name. |
 | `environment:` | The OS, OS version and architecture, detected automatically. |
@@ -1915,8 +2128,10 @@ $ # back to where you were.
 ### Storing the Work
 
 `pause` and `abort` never commit the work itself to the issue branch. They
-first commit the stop to the ticket's `claim-history` on the issue branch,
-whose tip is then `B`. Then they create a separate branch at `B`,
+first record the stop in the ticket's `claim-history` (see
+[Where the Records Live](#where-the-records-live)): on the issue branch in
+the `develop` model, or on `rwf/UMBRELLA-main` in the `continuous` model. The
+issue branch's tip is then `B`. Then they create a separate branch at `B`,
 `PAUSE-<issue-key>` or `ABORT-<issue-key>`, holding the work. The branch is
 always created, even when
 nothing is stored, so its existence is the record that the ticket was paused
@@ -1968,8 +2183,8 @@ the stored work exactly as it was:
 
 Staged changes therefore come back staged, unstaged changes unstaged, and
 untracked files untracked. The `PAUSE-` or `ABORT-` branch is then deleted
-locally, and the new start is committed to the ticket's `claim-history` on the
-issue branch. A branch that is never resumed or reclaimed stays, as the record
+locally, and the new start is recorded in the ticket's `claim-history`, in the
+same place as the stop. A branch that is never resumed or reclaimed stays, as the record
 of the stored work. Resuming or reclaiming from another clone requires the
 branch to have been pushed.
 
@@ -1978,7 +2193,7 @@ there. `resume --push` and `reclaim --push` push the issue branch and delete
 the server's stop branch together, in one atomic push. If the ticket has
 already been resumed or reclaimed locally, they do only that push. Until then,
 a stale server copy is harmless: it is ignored once the ticket's
-`claim-history` on the issue branch records a newer `resume` or `reclaim`.
+`claim-history` records a newer `resume` or `reclaim`.
 
 If the issue branch has moved since the pause despite the hook below, the
 stored changes are applied onto its new tip with a three-way merge, as
@@ -1998,8 +2213,10 @@ a commit, merge, cherry-pick, rebase, reset or pull. The hook rejects any
 update to the issue branch while its `PAUSE-<issue-key>` or
 `ABORT-<issue-key>` exists, before anything changes, and tells the user to run
 `rwf resume`. It ignores every other update, including fetches. It also ignores
-a stop branch, local or fetched from the server, when the `claim-history` at
-the issue branch's tip records a `resume` or `reclaim` newer than that stop,
+a stop branch, local or fetched from the server, when the ticket's
+`claim-history` (at the issue branch's tip in the `develop` model, on
+`rwf/UMBRELLA-main` in the `continuous` model) records a `resume` or
+`reclaim` newer than that stop,
 so a server copy left behind after a resume does not block anyone.
 
 Like the merge drivers, a hook is never taken from the repository, so RWF
@@ -2029,8 +2246,9 @@ A branch's version is what `version current` prints (see
 [Version commands](#version-commands)). On an untested issue branch it is
 `X.Y.Z-issue.P.Q.-1.0`, and the first test increments `R` to 0. `X.Y.Z` always
 comes from `version.txt`, which the branch's files inherit from its parent: it
-stays the same under an umbrella and changes under `main` when `main` has
-moved.
+stays the same under an umbrella and under `develop`, and changes under `main`
+when `main` has moved. `develop` itself has the version
+`X.Y.Z-develop.0.R.0` (see [The `develop` Branch](#the-develop-branch)).
 
 When each counter changes is decided by `version for-test` (see step 1 of
 [Running Tests](#running-tests)).
@@ -2041,9 +2259,10 @@ branch as well as on a PRELIM.
 
 Merging sets one further version, once, when it has been decided that this is
 what merges: step 4.5.2 of [`kickstart`](#kickstart) runs
-`version next-parent [<bump-ver>]`. Merging into an umbrella takes the
-parent's version and increments it (R+1, S=0); merging into `main` increments
-the stable version according to the ticket's `bump-ver`. Each child would
+`version next-parent [<bump-ver>]`. Merging into an umbrella or `develop`
+takes the parent's version and increments it (R+1, S=0); merging into `main`,
+which only happens in the `continuous` model, increments the stable version
+according to the ticket's `bump-ver`. Each child would
 otherwise set the shared version to its own issue number, either relabelling
 the umbrella or conflicting with other children. The tests that ran before it
 remain valid, because version preparation only changes version data.
@@ -2070,27 +2289,31 @@ not require repeating tests for the unchanged implementation.
 and is definitive. Every command that changes the version writes
 `.rwf/version.txt`, runs `.rwf/repo/version-update`, which copies it into the
 repository's own files as appropriate, and commits the change as its own
-commit with the message `RWF-VERSION`. `version-update` never commits.
+`RWF-VERSION` commit, whose message says which command made it (see
+[Commit Messages](#commit-messages)). `version-update` never commits.
 
 | Command | Does |
 | --- | --- |
 | `version current` | Prints the current branch's version. See the steps below the table. |
-| `version align` | Names the new PRELIM and aligns the version with the parent's before the PRELIM merge. See the steps under [Done](#done). |
-| `version for-test` | Prepares the ticket's version for a test. See step 1 of [Running Tests](#running-tests). |
-| `version next-parent [<bump-ver>]` | Copies `version.txt` from the parent's tip, then increments it once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`, reading the umbrella's version as `version current` does. One `RWF-VERSION` commit. |
+| `version align` | Names the new PRELIM and aligns the version with the parent's before the PRELIM merge. See the steps under [Done](#done). One `RWF-VERSION: umbrella align (from <last-issue-version>)` commit. |
+| `version for-test` | Prepares the ticket's version for a test. See step 1 of [Running Tests](#running-tests). One `RWF-VERSION: issue next (from <last-issue-version>)` commit. |
+| `version next-parent [<bump-ver>]` | Copies `version.txt` from the parent's tip, then increments it once: by `<bump-ver>` when the parent is `main`, otherwise `R+1, S=0`, reading the umbrella's or `develop`'s version as `version current` does. One `RWF-VERSION: umbrella next (<last-issue-version> into <last-umbrella-version>)` commit. |
 
 `version current` does the following:
 
-1. Take `P` and `Q` from the branch name. On a branch without them, such as
-   `main`, print `version.txt` as is and stop.
-2. If `version.txt` contains `issue.<P>.<Q>.`, take `X.Y.Z`, `R` and `S` from
-   `version.txt`.
+1. Take `P` and `Q` from the branch name; on `develop`, `P` is `develop` and
+   `Q` is 0. On a branch without them, such as `main`, print `version.txt` as
+   is and stop.
+2. If `version.txt` contains `issue.<P>.<Q>.` (on `develop`,
+   `develop.0.`), take `X.Y.Z`, `R` and `S` from `version.txt`.
 3. Else:
    1. Take `X.Y.Z` from `version.txt`.
    2. If on a PRELIM branch, take `R` and `S` from the branch name.
-   3. Else, on an issue branch, use `R=-1, S=0`: the code on that branch has
-      not been tested yet.
-4. Print `X.Y.Z-issue.P.Q.R.S`. The `-1` is never written to `version.txt`.
+   3. Else, on an issue branch or `develop`, use `R=-1, S=0`: the code on that
+      branch has not been tested yet, or nothing has landed on `develop` since
+      the last publish.
+4. Print `X.Y.Z-issue.P.Q.R.S`, or `X.Y.Z-develop.0.R.0` on `develop`. The
+   `-1` is never written to `version.txt`.
 
 ### Running Tests
 
@@ -2104,17 +2327,26 @@ commit with the message `RWF-VERSION`. `version-update` never commits.
       `R+=1, S=0`. For a previously tested, unchanged implementation on a moved
       parent, keep `R` and add 1 to the starting `S`. An unchanged retry on the
       same parent, including after `incomplete`, keeps both counters. A code
-      change is any commit other than an `RWF-VERSION` commit, an
-      `RWF-EVIDENCE` commit, or the PRELIM's merge with the parent. So a
-      revision without an `R.0` version had a conflict that had to be
-      resolved.
+      change is any commit other than an `RWF-BRANCH`, `RWF-VERSION`,
+      `RWF-EVIDENCE` or `RWF-TICKETS` commit, or the PRELIM's merge with the
+      parent. So a revision without an `R.0` version had a conflict that had
+      to be resolved.
    3. Write the resulting version to `version.txt` and execute `version-update`.
       If the version changed, also delete all of `.rwf/ci/test-results/`:
       earlier results don't apply to the new version.
-   4. Commit with the message `RWF-VERSION`, unless no change is detected.
+   4. Commit with the message
+      `RWF-VERSION: issue next (from <last-issue-version>)`, where
+      `<last-issue-version>` is the version from step 1.1, with the branch's
+      addendum (see [Commit Messages](#commit-messages)), unless no change is
+      detected.
 2. Run the requested tests.
 3. Write each test's result to its own file (see [Testing](#testing)), and
-   commit with the message `RWF-EVIDENCE: issue.<ticket-id>.<round>[-<addendum>]`.
+   commit with the message `RWF-EVIDENCE: <last-issue-version>[ <outcome>]`,
+   where `<last-issue-version>` is the version just tested, with the branch's
+   addendum (see [Commit Messages](#commit-messages)), and `<outcome>` is the run's outcome from the outcome table under
+   [Done](#done): `FAIL`, `SKIP-FAIL`, `SKIP-SUCCEED` or `INCOMPLETE`, and
+   nothing when every test succeeded. An unchanged rerun whose result files
+   come out identical adds no commit.
 4. When all of the run's tests, manual ones included, have results, tag the
    version according to the outcome table under [Done](#done). An
    `incomplete` run gets no tag. This is the only place a PRELIM is tagged.
@@ -2133,3 +2365,50 @@ This is step 4.5 of [`kickstart`](#kickstart), focused on the merge.
       `version next-parent [<bump-ver>]`.
    3. Merge into the parent.
    4. Tag the merge with the new version, adding `-CI-SKIP` if needed.
+
+## Commit Messages
+
+RWF makes its own commits only for its own state, never for code, and each is
+a separate commit whose message starts with an `RWF-` key in capitals. The
+keys and their formats:
+
+| Message | Made by | On |
+| --- | --- | --- |
+| `RWF-BRANCH: <key> RWF-PARENT: <parent-key> (<parent's version>)` | `start`: the empty identity commit (see [Parent Identity](#parent-identity)); `rwf init repo --flow develop` for `develop` | The new branch, as its first commit |
+| `RWF-TICKETS: <last-issue-version> (<ticket-op>)`, or `RWF-TICKETS: <last-umbrella-version> (<ticket-op>)` for a `start` or `reopen` | Every change to the ticket records (see [Where the Records Live](#where-the-records-live)) | Where the records live |
+| `RWF-VERSION: umbrella align (from <last-issue-version>)` | `version align` (see [Done](#done)) | The issue branch or PRELIM being aligned |
+| `RWF-VERSION: issue next (from <last-issue-version>)` | `version for-test` (see [Running Tests](#running-tests)) | The branch being tested |
+| `RWF-VERSION: umbrella next (<last-issue-version> into <last-umbrella-version>)` | `version next-parent` (see [`kickstart`](#kickstart)), and `rwf publish` (see [Publishing](#publishing)) | The PRELIM about to land; `develop` for a publish |
+| `RWF-EVIDENCE: <last-issue-version>[ <outcome>]` | Running tests (see [Running Tests](#running-tests)) | The branch tested |
+| `RWF-STAGED`, `RWF-UNSTAGED` | `pause` and `abort` (see [Storing the Work](#storing-the-work)) | The `PAUSE-` or `ABORT-` branch |
+
+- `<last-issue-version>` and `<last-umbrella-version>` are what
+  `version current` printed on that branch before the commit, written without
+  `X.Y.Z` and always followed by the branch's `[-<addendum>]`, so every message
+  names the implementation it belongs to: `issue.<P>.<Q>.<R>.<S>[-<addendum>]`
+  for an issue or PRELIM branch (for example `issue.9.0.2.1`, or
+  `issue.9.0.2.1-alt` for a replacement implementation), `develop.0.<R>.0` for
+  `develop`, and `X.Y.Z` for `main`. `<last-issue-version>` is the version of
+  the ticket's own branch; `<last-umbrella-version>` is the parent's. For an
+  `RWF-EVIDENCE` commit, `version for-test` has already set the version, so
+  `<last-issue-version>` is the version just tested. A version message does
+  not show the version it sets; that is in the commit's change.
+- `<outcome>` is `FAIL`, `SKIP-FAIL`, `SKIP-SUCCEED` or `INCOMPLETE`, and is
+  left out when every test succeeded.
+- `<ticket-op>` in `RWF-TICKETS` names the change: `start <issue-key>`,
+  `reopen <issue-key>`, `resume`, `reclaim`, `pause`, `abort`, `done`, `add`,
+  `preconvert`, `convert`, `update` or `migrate`, for example
+  `RWF-TICKETS: issue.5.0.-1.0 (start issue.9.0)`. `add`, `preconvert` and
+  `convert` also cover the breakdown files they change
+  (`.rwf/umbrellas/**/*.md`); where those and the records are on different
+  branches, each branch gets a commit with the same message, in dependency
+  order (see [Where the Records Live](#where-the-records-live)).
+
+Merges are not RWF commits: a PRELIM merge, a landing merge and a publish
+always keep Git's default merge message, such as
+`Merge branch 'PRELIM-issue.9.0.4.0' into issue.5.0--umbrella-5`. RWF never
+replaces it, because it is how RWF finds which ticket brought a commit into a
+branch after the PRELIM branch has been retired: a landing merge is one whose
+message merges a `PRELIM-issue.…` branch into a branch that is not a PRELIM
+(see
+[preliminary feature testing](Workflow_in_a_Nutshell_-_preliminary_feature_testing.md#git-finding-the-ticket-that-brought-a-commit-in)).
