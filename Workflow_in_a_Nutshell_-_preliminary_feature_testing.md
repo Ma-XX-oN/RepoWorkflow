@@ -25,6 +25,7 @@ are in [TRACKER_GITHUB.md](TRACKER_GITHUB.md).
 - [GitHub: Wait Timer on a Free Private Repository](#github-wait-timer-on-a-free-private-repository)
 - [GitHub: Billing of a Sleeping Job](#github-billing-of-a-sleeping-job)
 - [GitHub: One-Shot Scheduled Workflow Committed by CI](#github-one-shot-scheduled-workflow-committed-by-ci)
+- [ChatGPT: Agent-Scheduled Manual-Test Timeout](#chatgpt-agent-scheduled-manual-test-timeout)
 - [GitHub: Tracker API Batching and Limits](#github-tracker-api-batching-and-limits)
 - [GitHub: Content Limits for Changes and for CI](#github-content-limits-for-changes-and-for-ci)
 - [GitHub: Ticket Links in Headings](#github-ticket-links-in-headings)
@@ -1927,6 +1928,127 @@ one-shot scheduled workflow would need a stored credential with that scope:
 
 The design was dropped. How free private repositories get delayed execution
 is still to be decided.
+
+## ChatGPT: Agent-Scheduled Manual-Test Timeout
+
+**Checks:** delayed agent wake-up, successor task creation, self-disabling,
+self-rescheduling, and isolation of two timers due at the same instant.
+
+**Nutshell rule:** [CI Adapter](Workflow_in_a_Nutshell.md#ci-adapter):
+`GitHub_privateReg` needs a manual-test timeout mechanism. Agent scheduling
+is a candidate fallback, not an implemented `ci delay` or `ci cancel`
+contract. The [Kickstart](Workflow_in_a_Nutshell.md#kickstart) deadline and
+PRELIM identity remain authoritative.
+
+**Ran:** ChatGPT web scheduled automations, November 25–26, 2026, Toronto
+(EST, UTC−05:00); final registry readback November 27, 2026. No repository,
+CI workflow or credentials were changed during testing. Scheduler version
+was not exposed. Evidence is from scheduler run metadata and published
+agent reports, not two independent providers.
+
+### One-shot successor creation
+
+A one-shot task requested a one-hour delay. Its stored target was
+2026-11-26 00:35:41 EST, recorded start 00:35:18.940 (22.060 s early),
+and completion 00:35:36.180. Task ID:
+`6b07b6d7ee70819181c806b208eacaf8`; run ID:
+`1261ddb5-7818-8322-b387-f9a828bf184f`.
+
+The scheduled agent attempted to create a new one-shot successor with
+a relative one-hour delay. The stored run report records this rejection:
+
+```text
+Automation creation is unavailable during an automation run.
+```
+
+The planned eight-sample chain stopped after one sample. The raw error
+response was not separately retained. Do not depend on autonomous
+creation of successor tasks.
+
+### Controlled simultaneous-timer test
+
+The initial self-modification experiment had an anomalously early
+invocation. A subsequent staggered experiment did not isolate a
+collision. Both were excluded from canonical timing acceptance;
+the pending experimental timers were disabled. The controlled restart
+preserved creation order (disable first, reschedule second), with
+exactly two experimental tasks in the same conversation, due at the
+same instant. Both used exact scheduling, timezone America/Toronto:
+
+```text
+BEGIN:VEVENT
+DTSTART;TZID=America/Toronto:20261126T175000
+RRULE:FREQ=HOURLY;COUNT=2
+END:VEVENT
+```
+
+**Procedure:** create the tasks in an ordinary ChatGPT session. On waking,
+each obtains the Toronto clock and reads its own and its peer's registry
+records, including IDs, enabled states, schedules and run timestamps.
+
+- Task One (`6b08a8e56abc81918ff06c5cb6bc8e01`): update only its own
+  ID with `is_enabled=false`; reread both records and report changes.
+- Task Two (`6b08a8eaf7b881918e4b5ed5f71ce7dd`): on the original first
+  occurrence, update only its own ID with a nonrecurring VEVENT and
+  relative DTSTART offset `{"hours":1}`, exact scheduling and Toronto
+  timezone. Reread both records. On the replacement invocation, report
+  timing and both records without any further update.
+
+Neither task may modify its peer, create tasks or touch the repository.
+The two-occurrence original schedule bounds the test if modification
+fails. Accept starts within ±30 minutes of each recorded target.
+
+**Results:** actual scheduler start minus scheduled time, not the
+agent's first clock observation. All times November 26 EST.
+
+| Invocation | Target | Start | Completion | Error (s) |
+| --- | --- | --- | --- | ---: |
+| One, disable | 17:50:00 | 17:54:04.833 | 17:54:29.408 | +244.833 |
+| Two, reschedule | 17:50:00 | 17:54:19.373 | 17:54:38.359 | +259.373 |
+| Two, replacement | 18:54:27 | 18:49:39.463 | 18:49:56.155 | −287.537 |
+
+The first and replacement rows were reread directly from the registry
+on November 27. The initial Task Two row is historical evidence from
+the published run reports; the registry exposes only the latest run.
+The reports record 10.035 s of overlapping execution lifetimes (not
+parallel CPU execution), successful independent configuration updates
+(`Automation updated.`, success=true), and no observed interference.
+Task One disabled itself; Task Two replaced its recurrence with:
+
+```text
+BEGIN:VEVENT
+DTSTART:20261126T235427Z
+END:VEVENT
+```
+
+Final registry readback on November 27:
+
+- Task One: disabled, next run null, last run
+  `eb079835-02dc-832f-8ebf-1db9c6b5c0c7`, completed; no later run
+  recorded after its original 18:50 recurrence.
+- Task Two: disabled, next run null, replacement run
+  `ea57b77a-796c-8323-951d-3d090e483ae2`, completed.
+
+All three controlled invocations produced results within ±30 minutes.
+Maximum absolute deviation: 287.537 s (4 min 47.537 s). Neither initial
+invocation was missing or interrupted in the recorded results. Both
+tasks are now inactive. The small sample does not guarantee future
+reliability or exclude unexposed scheduler attempts.
+
+**Conclusion:** self-disabling, self-rescheduling and overlapping
+invocations worked in this controlled experiment. A pre-existing task
+can change its own schedule without creating a successor task. For
+RWF, agent-owned scheduling is a candidate for free private repositories
+without consuming GitHub runner time while waiting. Keep the deadline
+and PRELIM identity in authoritative RWF state; recheck both before
+timeout dispatch, reject stale or duplicate operations and never expire
+early. The replacement invocation was early, so an early wake must
+preserve a future check (for example, reschedule for an appropriate later
+time within tolerance). Hourly recurrence alone does not guarantee a
+30-minute maximum delay. Authenticated GitHub dispatch from a scheduled
+agent, actual RWF timeout processing, missed-wake recovery and repeated
+self-rescheduling over many cycles remain untested. This is platform
+feature evidence, not production adapter acceptance.
 
 ## GitHub: Tracker API Batching and Limits
 
