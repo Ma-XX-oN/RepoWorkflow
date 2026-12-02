@@ -189,6 +189,8 @@ worktree-local files.
 │       ├── tests-temporary.json
 │       ├── tests-temporary/
 │       ├── MIT-timeout.txt
+│       ├── conflict-resolution-timeout.txt
+│       ├── duration-sample-window.txt
 │       └── test-results/
 │           └── <id-range>/<test-id>.md
 └── RepoWorkflow
@@ -214,8 +216,8 @@ rwf/UMBRELLA-<parent-key>         (orphan branch, one per merge destination)
     └── ci/
         └── queue/
             ├── active/
-            ├── waiting/
             ├── queued/
+            ├── waiting/
             └── timed-out/
 
 <worktree-git-dir>/
@@ -252,7 +254,9 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/ci/stdin` | Standard input for that CI command, if it has any. Exists only on CMD branches. See [Remote Commands](#remote-commands). |
 | `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
-| `.rwf/ci/MIT-timeout.txt` | How long the queue's active PRELIM waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
+| `.rwf/ci/MIT-timeout.txt` | How long the queue's active ticket waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
+| `.rwf/ci/conflict-resolution-timeout.txt` | How long the queue's active ticket waits for its owner to resolve a merge conflict with the parent (see [`kickstart`](#kickstart)), in the same format and with the same minimum and default as `MIT-timeout.txt`. |
+| `.rwf/ci/duration-sample-window.txt` | How many of each test's most recent `duration:` records `kickstart` uses to estimate run times (see [PRELIM Queue](#prelim-queue)). Absent, empty or invalid means 10. |
 | `.rwf/ci/test-results/<id-range>/<test-id>.md` | The latest result of each test for the branch's current code, one file per test, in ranges of 1,000 ticket numbers taken from the test's ID. Earlier results are in Git history. See [Testing](#testing). |
 | `rwf/UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination; in the `continuous` model, `rwf/UMBRELLA-main` also holds the ticket records. See [Umbrella branches](#umbrella-branches). |
 | `RepoWorkflow/tickets` | The only interface for reading and changing ticket records. See [Ticket records](#ticket-records). |
@@ -957,11 +961,13 @@ The rest of the script reads `version.txt`, builds the dict and calls
 
 | Command | What it does | `GitHub` | `GitHub_privateReg` |
 | --- | --- | --- | --- |
-| `ci install` | Writes the host's CI configuration. Run by `rwf init repo`. | A workflow that runs the remote wrapper when a CMD branch is pushed; `kickstart` under concurrency group `rwf-merge-<parent-key>`; the daily CMD cleanup; a timeout workflow; and an environment whose wait timer is the `MIT-timeout.txt` value | The same, without the environment |
+| `ci install` | Writes the host's CI configuration. Run by `rwf init repo`. | A workflow that runs the remote wrapper when a CMD branch is pushed, in concurrency group `rwf-cmd-<source-key>` named from the CMD commit's message; a workflow that runs `kickstart` with the time limit it is given; the daily CMD cleanup; a timeout workflow; and environments whose wait timers are the conflict and manual-test timeouts. Every job passes its time limit to RWF in `RWF_TIMEOUT_MINUTES`, set from the same value as its `timeout-minutes` | The same, without the environments |
 | `ci status <CMD-branch>` | Prints the run's state (queued, running, succeeded or failed) and its link. Used by `rwf remote-status` and `--poll`. | Workflow-runs API | Same |
 | `ci run-link` | Inside a CI run, prints that run's link, for the test evidence's `runner:` field. | From the run's environment variables | Same |
-| `ci delay <parent-key> <PRELIM>` | Arranges for `rwf umbrella kickstart <parent-key> --timed-out <PRELIM>` to run once after the manual-test timeout. Used by step 4.3 of [`kickstart`](#kickstart). | Dispatches the timeout workflow with those two inputs; its job waits out the environment's wait timer, then runs `kickstart` | To be decided |
-| `ci cancel <parent-key> <PRELIM>` | Cancels that pending run. Used by steps 2.1 and 2.2 of [`kickstart`](#kickstart). | Cancels the waiting run | To be decided |
+| `ci deadline` | Inside a CI run, prints the time, in UTC, at which the host will cut the run off. Used by steps 2.1.1, 2.3, 3 and 4.2 of [`kickstart`](#kickstart). | The job's `started_at` from the REST API, plus `RWF_TIMEOUT_MINUTES` | Same |
+| `ci kickstart <parent-key> <time-limit>` | Starts a fresh run of `rwf umbrella kickstart <parent-key>` now, with a time limit of `<time-limit>` (`[[h:]m:]s`). Used by step 4.2 of [`kickstart`](#kickstart). | Dispatches the `kickstart` workflow with `GITHUB_TOKEN`; its `timeout-minutes` and `RWF_TIMEOUT_MINUTES` come from the input | Same |
+| `ci delay <parent-key> <issue-key>` | Arranges for `rwf umbrella kickstart <parent-key>` to run once after the active entry's conflict or manual-test deadline. Used by steps 4.1 and 4.3 of [`kickstart`](#kickstart). | Dispatches the timeout workflow with those two inputs; its job waits out the matching environment's wait timer, then runs `kickstart` | To be decided |
+| `ci cancel <parent-key> <issue-key>` | Cancels that pending run. Used by steps 2.1.1 and 2.2.1 of [`kickstart`](#kickstart). | Cancels the waiting run | To be decided |
 
 The `GitHub` adapter's behaviour was confirmed by testing, and the designs
 tried for `GitHub_privateReg` failed; both are recorded in
@@ -1143,8 +1149,8 @@ including after a crash, so no separate cleanup is needed.
 
 **`done --remote`** submits the ticket to the parent's queue. If any
 dependency is incomplete, the client adds a `waiting/` entry itself, without
-starting CI. Otherwise CI adds the PRELIM to `queued/`, unless it is already
-present, and runs `rwf umbrella kickstart <parent-key>`.
+starting CI. Otherwise CI adds the ticket to `queued/`, unless it is already
+present, and runs `rwf umbrella kickstart <parent-key>` in the same VM.
 
 `--stop-on-fail` is forwarded to testing and recorded in the queue entry (see
 [PRELIM queue](#prelim-queue)).
@@ -1445,75 +1451,133 @@ ticket was created can still be matched.
 ### PRELIM Queue
 
 `.rwf/ci/queue/` on the UMBRELLA branch holds one empty file per submitted
-PRELIM:
+ticket:
 
 | Directory | Contents |
 | --- | --- |
-| `waiting/` | PRELIMs whose dependencies are not yet `completed` in the parent. |
-| `queued/` | PRELIMs ready to be processed. |
-| `active/` | Zero or one PRELIM currently being processed. |
-| `timed-out/` | PRELIMs whose manual-test wait expired. |
+| `active/` | Zero or one ticket currently being processed. |
+| `queued/` | Tickets ready to be processed. |
+| `waiting/` | Tickets whose dependencies are not yet `completed` in the parent. |
+| `timed-out/` | Tickets whose conflict or manual-test wait expired. |
 
 Each entry is named:
 
 ```text
-<PRELIM-branch>[=<id>,<id>…][~stop-on-fail]
+<issue-key>[=<id>,<id>…][~<field>[=<value>]]…
 ```
 
-`=` lists the dependencies still incomplete (only in `waiting/`), and
-`~stop-on-fail` records that the submission asked for testing to stop at the
-first failure. `~` cannot appear in a branch name, so it separates
-unambiguously; `=` and `,` are legal in file names on every platform. For
-example, `PRELIM-issue.786.0.0.0=812~stop-on-fail`.
+`=` lists the dependencies still incomplete. It appears only in `waiting/` and
+is removed when the entry moves to `queued/`. Each `~` field records one thing
+about the entry:
 
-Queue changes are file moves committed to the UMBRELLA branch and pushed with
-compare-and-swap. A rejected push is re-evaluated against the new tip, not
-replayed. A submission that finds dependencies incomplete commits its
+| Field | Meaning |
+| --- | --- |
+| `~stop-on-fail` | The submission asked for testing to stop at the first failure. |
+| `~auto-test=<duration>[,<deadline>]` | `<duration>`: an upper bound on how long the outstanding automatic tests take, in `[[h-]m-]s` format (like `MIT-timeout.txt`'s, with `-` instead of `:`). `<deadline>`: present while a run is working on the entry; the time at which the host cuts that run off. Without it, the entry is free for the next `kickstart` to take. |
+| `~conflicts[=<deadline>]` | Merging the ticket onto the parent conflicted; its owner has until `<deadline>` to resolve it. Without the deadline, in `timed-out/` only: that wait expired. |
+| `~manual-test[=<deadline>]` | The automatic tests passed; the entry waits for manual results until `<deadline>`. Without the deadline, in `timed-out/` only: that wait expired. |
+
+Deadlines are in UTC, as `YYYY-MM-DDTHH-MM-SSZ`, with `-` instead of `:`, which
+Windows forbids in file names. `~` cannot appear in a branch name, so it
+separates unambiguously; `=` and `,` are legal in file names on every platform.
+For example, `issue.786.0=812~stop-on-fail` in `waiting/`, and
+`issue.786.0~stop-on-fail~auto-test=30-0,2026-12-01T22-30-00Z` (30 minutes) in
+`active/`.
+
+The `<duration>` estimate adds up, over the outstanding automatic tests, the
+longest of each test's last recorded `duration:` values (see [Running
+Tests](#running-tests)). How many records are considered is set in
+`.rwf/ci/duration-sample-window.txt`; absent, empty or invalid means 10. If a
+test has no recorded duration, the estimate is the time the current run has
+left, less a margin.
+
+Queue changes are file moves and renames committed to the UMBRELLA branch and
+pushed with compare-and-swap. A rejected push is re-evaluated against the new
+tip, not replayed. A submission that finds dependencies incomplete commits its
 `waiting/` entry the same way, from the client, without starting CI.
 
-Only the active PRELIM is tested, so time isn't spent on candidates whose
-results would be invalidated by the next merge. In CI, only one `kickstart`
-runs per parent at a time: its job uses the concurrency group
-`rwf-merge-<parent-key>` without cancelling the one in progress.
+Only the active ticket is tested, so time isn't spent on candidates whose
+results would be invalidated by the next merge. At most one run works on a
+parent's queue at a time: a run claims the `active/` entry by writing the
+`~auto-test` deadline in a compare-and-swap push, and other runs leave an entry
+alone while its deadline hasn't passed. An entry without a deadline (handed
+off, see step 4.2 of [`kickstart`](#kickstart)) or with one that has passed
+(its run ended without finishing) is taken by the next `kickstart`.
 
 ### `kickstart`
 
 ```text
-rwf umbrella kickstart <parent-key> [--timed-out <PRELIM>] [--debug]
+rwf umbrella kickstart <parent-key> [--debug]
 ```
 
-`kickstart` processes the parent's queue. `done --remote` runs it after
-queuing a ticket, and the manual-test timeout runs it directly with
-`--timed-out`. It runs in CI; run locally it fails unless `--debug` is given,
-in which case it runs the same procedure but logs instead of contacting
-anyone or setting up a timeout. The "local" branches below are taken by local
-`done`, which runs step 4 on its own ticket.
+`kickstart` processes the parent's queue. `done --remote` runs it in the same
+VM after queuing a ticket; the deferred timeout action runs it after a
+conflict or manual-test deadline; and a run that runs short of time starts a
+fresh one to take over the active entry (step 4.2). It runs in CI; run
+locally it fails unless `--debug` is given, in which case it runs the same
+procedure but logs instead of contacting anyone or setting up a timeout. The
+"local" branches below are taken by local `done`, which runs step 4 on its own
+ticket.
 
 1. If `waiting/` is not empty, move every entry whose dependencies are now
    `completed` in the ticket records (see
    [Where the Records Live](#where-the-records-live)) to `queued/`.
-2. If `active/` is not empty and the active PRELIM is waiting on manual
-   tests:
-   1. If its manual results are complete, cancel its timeout action with
-      `ci cancel <parent-key> <PRELIM>` and continue. With `~stop-on-fail`, a
-      recorded `failed` counts as complete.
-   2. Otherwise, if this run was invoked with `--timed-out` naming the active
-      PRELIM, move it from `active/` to `timed-out/` and cancel its timeout
-      action with `ci cancel <parent-key> <PRELIM>`.
-   3. Otherwise, stop.
+2. If `active/` is not empty:
+   1. If the entry has `~conflicts`:
+      1. If the ticket's latest PRELIM contains the parent's tip, its owner
+         has resolved the conflict: cancel its timeout action with
+         `ci cancel <parent-key> <issue-key>`, replace `~conflicts=<deadline>`
+         with an `~auto-test` deadline as in step 3, and go to step 4.
+      2. Otherwise, if its deadline has passed, move it to `timed-out/`,
+         keeping `~conflicts` without its deadline, and go to step 3.
+      3. Otherwise, stop.
+   2. If the entry has `~manual-test`:
+      1. If its manual results are complete, cancel its timeout action with
+         `ci cancel <parent-key> <issue-key>` and go to step 4. With
+         `~stop-on-fail`, a recorded `failed` counts as complete.
+      2. Otherwise, if its deadline has passed, move it to `timed-out/`,
+         keeping `~manual-test` without its deadline, and go to step 3.
+      3. Otherwise, stop.
+   3. Otherwise, if the entry's `~auto-test` has no deadline, or its deadline
+      has passed, take the entry over: write a new deadline as in step 3 and
+      go to step 4.
+   4. Otherwise, another run is working on the entry: stop.
 3. If `active/` is empty and `queued/` is not, move a randomly selected entry
-   from `queued/` to `active/`.
+   from `queued/` to `active/`, writing its `~auto-test` estimate and, as its
+   deadline, the time this run will be cut off (`ci deadline`, see
+   [CI Adapter](#ci-adapter)), in the same push.
 4. If `active/` is not empty:
    1. If the ticket has no PRELIM, or the parent's tip has moved since its
-      latest PRELIM was created, create a new PRELIM (see [Done](#done)).
+      latest PRELIM was created, create a new PRELIM (see [Done](#done)). If
+      the merge conflicts:
+      - Locally, report the conflict and stop.
+      - Otherwise, replace the `~auto-test` deadline with
+        `~conflicts=<deadline>` (now plus the timeout in
+        `.rwf/ci/conflict-resolution-timeout.txt`), contact the ticket's owner
+        with `contact`, set up a one-time deferred action with `ci delay
+        <parent-key> <issue-key>`, and stop. The owner resolves the conflict on
+        the PRELIM and submits `rwf done --remote` again. Holding the entry in
+        `active/` means the conflict is resolved once, against a parent that
+        doesn't move meanwhile.
    2. Run the outstanding automatic tests (see [Running Tests](#running-tests)).
+      In CI, if the `~auto-test` estimate doesn't fit in the time this run has
+      left, hand off instead of starting them. While they run, RWF watches that
+      time and, shortly before the cut-off, stops the running test, commits and
+      pushes the results of the tests that finished, and hands off. To hand off,
+      it calculates the estimate for the remaining tests and doubles it, capped
+      at the host's longest run (6 hours on GitHub), and removes the deadline,
+      in one push; then it starts a fresh `kickstart <parent-key>` with the
+      doubled estimate as its time limit using `ci kickstart <parent-key>
+      <time-limit>`, and stops. The fresh run claims the entry in step 2.3. If
+      all the tests need more than the longest run, several runs share them;
+      tests running that long should be investigated to determine if they need
+      to be.
    3. If all automatic tests passed and manual tests still need to run:
       - Locally, run the manual tests and stop.
-      - Otherwise, notify the `tester` accounts with `contact` (see
-        [Contact Adapter](#contact-adapter)), set up a one-time deferred
-        action that runs `kickstart <parent-key> --timed-out <PRELIM>` after
-        the manual-test timeout with `ci delay <parent-key> <PRELIM>` (see
-        [CI Adapter](#ci-adapter)), and stop.
+      - Otherwise, replace `~auto-test` with `~manual-test=<deadline>` (now
+        plus the manual-test timeout), notify the `tester` accounts with
+        `contact` (see [Contact Adapter](#contact-adapter)), set up a one-time
+        deferred action with `ci delay <parent-key> <issue-key>`, and stop.
    4. If any test failed (`failed` or `skip-as-failed`):
       - The PRELIM has been tagged by step 4 of
         [Running Tests](#running-tests).
@@ -1539,11 +1603,17 @@ anyone or setting up a timeout. The "local" branches below are taken by local
       - Locally, report the failure and stop.
       - Otherwise, contact the author, remove the entry from `active/`, and
         go to step 3.
-5. Otherwise, if `timed-out/` is not empty, move all its entries to `queued/`
-   and go to step 3.
+5. Otherwise, if `timed-out/` is not empty, move all its entries to
+   `queued/`, dropping their `~conflicts` and `~manual-test` fields, and go to
+   step 3. Step 4 then redoes whatever is still needed: it merges the parent
+   again if the PRELIM is out of date, which may conflict again, and asks for
+   the manual tests again if their results are still missing.
 
-The deferred timeout action runs once. If the PRELIM it names is no longer the
-active one, or is no longer waiting on manual tests, it does nothing.
+The deferred timeout action runs `kickstart <parent-key>` once, after the
+entry's deadline. Step 2 goes by the deadline written in the entry, not by
+which run arrives, so the action does nothing if the entry has moved on, and a
+`kickstart` that arrives after the deadline for another reason acts on it just
+the same.
 
 ### CMD Branch Cleanup
 
@@ -1931,6 +2001,16 @@ source branch, for example by committing test results, which is why the CMD
 branch MUST be rooted at the tip of the source branch. The command's output
 and result are stored in `.rwf/ci/cmd-results.txt` in that CMD branch.
 
+The CMD commit's message is the source key alone. The CI job takes its
+concurrency group, `rwf-cmd-<source-key>`, from that message (on GitHub,
+`github.event.head_commit.message`), since a group must be named before the
+job's VM starts and can't be cut out of the branch name.
+
+`--remote` rejects a submission while an earlier CMD branch for the same
+source key has no `.rwf/ci/cmd-results.txt` yet, since that command may still
+move the source branch's tip. Re-pushing the same CMD branch to retry a run
+that was never queued is not a new submission.
+
 ## Testing
 
 Tests are declared in `.rwf/ci/tests-regression.json`,
@@ -1981,7 +2061,7 @@ supply:
 | `machine:` | The `--machine <info>` given, or the host name. |
 | `environment:` | The OS, OS version and architecture, detected automatically. |
 | `runner:` | `local`, or CI with a link to the run, where its full log is kept. |
-| `duration:` | Optional. How long the test took. |
+| `duration:` | How long the test took, in `[[h:]m:]s` format. `kickstart` estimates run times from it (see [PRELIM Queue](#prelim-queue)). |
 | `reason:` | Only for `failed` and `skip-as-…` results: a short failure message, or the test after which `--stop-on-fail` skipped it. |
 
 The tested code is given by the commit that added the file, and the time by
@@ -2080,10 +2160,10 @@ $ rwf test integration [--manual|--automatic|particular-test-ids...] --count
 Remote `done` completes all required automatic tests before notifying the
 `tester` accounts (see [Contact Adapter](#contact-adapter)), and only requests
 manual tests once they have all passed. The queue's
-active PRELIM waits for manual results for the duration configured in
+active ticket waits for manual results for the duration configured in
 `.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
 `1:02:30` is 1 hour 2 minutes 30 seconds. Fields aren't limited to their usual
-range, so `3600`, `0:60:0`, `0:59:60` and `1:0:0` all mean one hour. On expiry, the PRELIM moves to
+range, so `3600`, `0:60:0`, `0:59:60` and `1:0:0` all mean one hour. On expiry, the entry moves to
 `timed-out/` so other submissions progress. It stays unmerged until its
 required manual results pass; timeout is not test failure.
 

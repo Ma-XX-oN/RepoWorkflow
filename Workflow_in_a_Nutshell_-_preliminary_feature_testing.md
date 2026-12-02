@@ -3015,7 +3015,8 @@ other trackers rely on `.rwf/repo/tracker` to convert the note.
 
 ## GitHub: CMD Branch Execution
 
-**Status:** run on 2026-12-01 on `Ma-XX-oN/Disposable-001` (public, free
+**Status:** run on 2026-12-01 and 2026-12-02 (UTC; tests 14 and 15 on the
+second day) on `Ma-XX-oN/Disposable-001` (public, free
 plan), with the user's own credentials, real `git push --atomic` and
 `gh api`.
 
@@ -3292,9 +3293,68 @@ jobs:
     So an API-only client can submit a command with one ref creation, and,
     through GraphQL `updateRefs`, can move the source branch and create the
     CMD branch atomically, which the REST `update_ref` alone can't. Whether
-    ChatGPT's connector exposes `updateRefs` was not checked.
+    ChatGPT's connector exposes `updateRefs` doesn't matter: an AI client
+    submits commands through RWF's CMD protocol, not by moving branches
+    itself.
 12. **Many CMD branches at once.** 10 CMD branches in one push: 20 runs, all
     queued after 1.4–2.4 s.
+13. **A group named from the CMD commit's message, with no extra job.** One
+    job with
+    `group: rwf-merge-${{ github.event.head_commit.message || inputs.parent }}`
+    and `cancel-in-progress: false`, sleeping 45 s; triggered by `CMD-*`
+    pushes (path `.rwf/ci/rwf`) and by `workflow_dispatch` with input
+    `parent`, standing in for the timeout's dispatch:
+    - (a) A CMD commit with message `issue.9131.0`: GitHub accepted the
+      expression, and the job received the message as `"issue.9131.0"`
+      (`toJSON`), without the trailing newline Git stores.
+    - (b) Three CMD commits with message `issue.9132.0` and one with
+      `issue.9133.0`, in one push: one `issue.9132.0` run ran
+      (21:00:07–21:00:52), one waited and ran after it (from 21:00:57), and
+      one was cancelled; the `issue.9133.0` run ran alongside the first
+      (from 21:00:08).
+    - (c) A CMD commit made with Git (`issue.9134.0` plus newline), then one
+      made through the REST API (`issue.9134.0`, no newline) 15 s later: same
+      group; the second waited until the first ended (21:02:49) and started at
+      21:02:54.
+    - (d) A CMD commit with message `issue.9135.0`, then a `workflow_dispatch`
+      with `parent=issue.9135.0` 15 s later: same group; the dispatch waited
+      until 21:04:43 and started at 21:04:50.
+
+    So a job's group can be named from the CMD commit's message before its VM
+    starts, with no extra job, and a dispatched run can join the same group
+    from an input. The whole message becomes the group name, so the message
+    must be the key alone. The test named its groups after a parent key; the
+    Nutshell uses this mechanism for one group per issue,
+    `rwf-cmd-<source-key>`, with the CMD commit's message the source key.
+14. **A fresh run started from a run, with its time limit from an input.** A
+    `workflow_dispatch`-only workflow with `permissions: actions: write` and
+    `timeout-minutes: ${{ fromJSON(inputs.minutes) }}`. A run dispatched by
+    hand (`depth=0`) ran `gh workflow run` twice with `GH_TOKEN` set to
+    `github.token`, dispatching `minutes=1` and `minutes=3`, each sleeping
+    120 s:
+    - Both dispatches were accepted, and both runs started within 7 s, as
+      `github-actions[bot]`: `GITHUB_TOKEN` can start a fresh run with no
+      timer, unlike a push with it (6).
+    - The `minutes=1` run was stopped after its step had run for about a
+      minute (job 02:03:18–02:04:33), with the annotation "The job has
+      exceeded the maximum execution time of 1m0s". Its conclusion is
+      `cancelled`, the same as a run cancelled by hand; only the annotation
+      tells them apart.
+    - The `minutes=3` run finished its 120 s (`success`).
+
+    So `kickstart` can hand an unfinished PRELIM to a fresh run straight away,
+    with a longer time limit (at most 360 minutes on GitHub-hosted runners),
+    and this works on any plan.
+15. **Whether a job can see its own time limit.** A job with
+    `timeout-minutes: 17` searched its environment variables, its `job`,
+    `runner` and `strategy` contexts, its event payload and the jobs API
+    entry for its own run. The limit appeared nowhere: the only `17` was
+    `JAVA_HOME_17_X64`, and the only `timeout` matches came from the
+    workflow's file name. The job's start is available: the jobs API's
+    `started_at` (02:22:04, one second before the step started), and the
+    `job` context's `check_run_id` identifies the job. So the workflow must
+    pass the limit in itself, for example in an environment variable set from
+    the same expression as `timeout-minutes`.
 
 **Conclusions** (from the results above; the design consequences are
 suggestions, not decided):
@@ -3309,12 +3369,17 @@ suggestions, not decided):
 - The workflow file must be in the CMD commit's tree, so a branch from before
   RWF's workflow was added can't run remote commands.
 - The wrapper's pushes with `GITHUB_TOKEN` need no loop protection.
-- A concurrency group doesn't serialise more than two runs: the third is
-  cancelled silently. The per-source group in 8b was the test's own
-  invention; RWF needs none, since two commands on one branch would almost
-  always be a mistake. What matters is the Nutshell's `kickstart` group
-  `rwf-merge-<parent-key>`: a waiting `kickstart --timed-out <PRELIM>` can be
-  replaced by a newer `kickstart` in the same way.
+- A concurrency group holds one running and one waiting run; a newer run
+  cancels the waiting one, silently (8b, 13b). So a group can't serialise all
+  `kickstart`s for one parent: a cancelled waiting run would lose its work,
+  such as a timeout. The Nutshell therefore gives each CMD job a group of its
+  own issue, `rwf-cmd-<source-key>`, named from the CMD commit's message (13),
+  where `--remote`'s refusal of a second unfinished CMD branch keeps at most
+  one run; and it serialises `kickstart` through the queue instead: a run
+  claims the `active/` entry by writing a deadline in a compare-and-swap push
+  (7, 8a), timeouts go by deadlines stored in the entry, and a run short of
+  time hands the entry to a fresh run (14) whose limit it passes in, since a
+  job can't see its own (15).
 - Without a group, overlapping write-backs settle through fetch, merge and
   retry. The retry merges add `Merge remote-tracking branch` commits; the
   wrapper must not rebase to avoid them, since rebasing would rewrite commits
@@ -3328,7 +3393,11 @@ suggestions, not decided):
 `issue.90xx.x--t` and the orphan `rwf/UMBRELLA-test`; `CMD-9001`, `CMD-9021`
 and `CMD-9023` were already gone in test 10). The workflows and the wrapper
 stand-in were added to `main` in `fca9a6c` and `83ef398` and removed in
-`5cb7cca`. The run logs stay in the repository's Actions history.
+`5cb7cca`. Test 13's eight `CMD-913x-…` branches were deleted afterwards,
+and its workflow was added in `49e379a` and removed in `17eaa57`. Test 14's
+workflow was added in `5899385` and removed in `3ee7b3c`, and test 15's was
+added in `7766d11` and removed in `f416807`. The run logs stay in the
+repository's Actions history.
 
 ## Ticket Records: CSV Parse Time by Size
 
