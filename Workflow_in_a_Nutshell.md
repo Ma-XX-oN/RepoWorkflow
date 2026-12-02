@@ -50,9 +50,10 @@ meant, the text says so.
 - [Pushing and Pulling](#pushing-and-pulling)
 - [Remote Commands](#remote-commands)
 - [Testing](#testing)
-  - [Temporary Tests](#temporary-tests)
-  - [Regression Tests](#regression-tests)
-  - [Integration Tests](#integration-tests)
+  - [The `rwf test` Command](#the-rwf-test-command)
+  - [RED/GREEN](#redgreen)
+  - [Replay Tests](#replay-tests)
+  - [Manual Tests](#manual-tests)
 - [Pausing a Ticket](#pausing-a-ticket)
   - [Storing the Work](#storing-the-work)
   - [Restoring the Work](#restoring-the-work)
@@ -182,13 +183,14 @@ worktree-local files.
 │   └── ci/
 │       ├── rwf                      (CMD branches only)
 │       ├── stdin                    (CMD branches only)
-│       ├── cmd-results.txt          (CMD branches only)
+│       ├── stdout                   (CMD branches only)
+│       ├── stderr                   (CMD branches only)
+│       ├── exit-code                (CMD branches only)
 │       ├── testers.txt
-│       ├── tests-regression.json
-│       ├── tests-integration.json
-│       ├── tests-temporary.json
-│       ├── tests-temporary/
-│       ├── MIT-timeout.txt
+│       ├── tests.json
+│       ├── tests-replay.json
+│       ├── tests-replay/
+│       ├── manual-test-timeout.txt
 │       ├── conflict-resolution-timeout.txt
 │       ├── duration-sample-window.txt
 │       └── test-results/
@@ -246,16 +248,15 @@ worktrees (`git rev-parse --git-common-dir`). Its files are not committed.
 | `.rwf/umbrellas/to-tickets/<ticket-id>.md` | A breakdown file whose conversion into tickets is pending; finished by a later `to-tickets` or `done --remote`. See [Creating the tickets](#creating-the-tickets). |
 | `.rwf/repo/*` | Repository adapter scripts and the repository owner. See [Repository adapter scripts](#repository-adapter-scripts). |
 | `.rwf/repo/tracker-users.csv` | Maps each claimant's `<user>` to their tracker handle, for `@` mentions, and marks the account that delegates manual tests. See [Contact Adapter](#contact-adapter). |
-| `.rwf/ci/tests-regression.json` | Catalogue of regression tests, including each ticket's RED/GREEN test. |
-| `.rwf/ci/tests-integration.json` | Catalogue of automatic and manual integration tests. |
-| `.rwf/ci/tests-temporary.json` | Catalogue of temporary development tests. |
-| `.rwf/ci/tests-temporary/` | Temporary test files. Regression and integration test sources stay wherever the repository's test harness expects them. |
+| `.rwf/ci/tests.json` | Catalogue of permanent tests, automatic and manual, including each ticket's RED/GREEN tests. See [Testing](#testing). |
+| `.rwf/ci/tests-replay.json` | Catalogue of replay tests. See [Replay Tests](#replay-tests). |
+| `.rwf/ci/tests-replay/` | Replay test files. Permanent test sources stay wherever the repository's test harness expects them. |
 | `.rwf/ci/rwf` | Arguments for the RWF command submitted to CI. Exists only on CMD branches. |
 | `.rwf/ci/stdin` | Standard input for that CI command, if it has any. Exists only on CMD branches. See [Remote Commands](#remote-commands). |
-| `.rwf/ci/cmd-results.txt` | Output/result of that CI command. Exists only on CMD branches. |
+| `.rwf/ci/stdout`, `.rwf/ci/stderr`, `.rwf/ci/exit-code` | Standard output, standard error and exit code of that CI command, committed together in one commit and one push. Exist only on CMD branches. See [Remote Commands](#remote-commands). |
 | `.rwf/ci/testers.txt` | Accepted tester identities. Everyone is currently trusted; the list is not enforced. |
-| `.rwf/ci/MIT-timeout.txt` | How long the queue's active ticket waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Integration Tests](#integration-tests). |
-| `.rwf/ci/conflict-resolution-timeout.txt` | How long the queue's active ticket waits for its owner to resolve a merge conflict with the parent (see [`kickstart`](#kickstart)), in the same format and with the same minimum and default as `MIT-timeout.txt`. |
+| `.rwf/ci/manual-test-timeout.txt` | How long the queue's active ticket waits for manual results, in `[[h:]m:]s` format. The minimum is one hour, and a lower value is invalid; an absent, empty or invalid value means one hour, with a warning. Timeout is not test failure. See [Manual Tests](#manual-tests). |
+| `.rwf/ci/conflict-resolution-timeout.txt` | How long the queue's active ticket waits for its owner to resolve a merge conflict with the parent (see [`kickstart`](#kickstart)), in the same format and with the same minimum and default as `manual-test-timeout.txt`. |
 | `.rwf/ci/duration-sample-window.txt` | How many of each test's most recent `duration:` records `kickstart` uses to estimate run times (see [PRELIM Queue](#prelim-queue)). Absent, empty or invalid means 10. |
 | `.rwf/ci/test-results/<id-range>/<test-id>.md` | The latest result of each test for the branch's current code, one file per test, in ranges of 1,000 ticket numbers taken from the test's ID. Earlier results are in Git history. See [Testing](#testing). |
 | `rwf/UMBRELLA-<parent-key>` | Orphan branch holding the merge authorisations, the PRELIM merge queue and the CMD branches awaiting cleanup for one merge destination; in the `continuous` model, `rwf/UMBRELLA-main` also holds the ticket records. See [Umbrella branches](#umbrella-branches). |
@@ -1014,8 +1015,8 @@ saying that manual tests are needed but no tester is registered, and RWF warns;
 `rwf start` warns earlier. A `<user>` with no row is named in the comment
 without a mention, and RWF warns; `rwf start` warns earlier (see
 [Ticket Claims](#ticket-claims)). A notification that cannot be delivered is
-reported in the CI log and `.rwf/ci/cmd-results.txt`, but never fails the RWF
-step that sent it.
+reported in the CI log and the CMD branch's `.rwf/ci/stderr`, but never fails
+the RWF step that sent it.
 
 Notification below means a comment through `.rwf/repo/contact`.
 Repository initialization follows:
@@ -1059,10 +1060,8 @@ $ # branch made from <git-branch>, starting with its identity commit
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ # Optionally (more mandatory than optional), agent creates the RED test and
-  # adds `issue.<ticket>-<regression-test-name>` to the regression catalogue
-  # and/or `issue.<ticket>-[manual--]<integration-test-name>` to the integration
-  # catalogue and/or `issue.<ticket>-[temp--]<test-name>` to the temporary
-  # catalogue.
+  # adds `issue.<ticket>-[manual-]-<description>` to `tests.json`, and any
+  # `issue.<ticket>-replay--<description>` to `tests-replay.json`.
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test RED # must fail
@@ -1074,10 +1073,7 @@ $ # agent implements task
 $ rwf test GREEN # must succeed, if not go back to "agent implements task"
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test regression [particular-test-ids...] # optional.  If not done, will be done on DONE.
-
-<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test integration [particular-test-ids...] # optional.  If not done, will be done on DONE.
+$ rwf test [--automatic|--manual|--replay] [all | children | family | <test-id>...] # optional.  If not run, will be run on `done`.
 
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf push
@@ -1250,10 +1246,11 @@ issue 9:                i1-i4         |                 |          |            
 ver txt added:                    v4-i9.2.1         v4-i9.3.0  v4-i9.3.0     v4-i9.4.0    v4-i9.4.1
 ver type tag:                        FAIL             no tag     no tag        no tag      SUCCESS
 
-ver type tag reason:                 Test             CI run      Build      MIT timeout
-                                   failure            failure    failure      or  build
-                                                                 due  to       failure
-                                                                bad merge     due to CI
+ver type tag reason:                 Test             CI run      Build      Manual test
+                                   failure            failure    failure       timeout
+                                                                 due  to      or  build
+                                                                bad merge      failure
+                                                                              due to CI
                                                                                 setup
 ```
 
@@ -1386,12 +1383,12 @@ whose behaviour differs: it goes through the parent's queue rather than
 merging directly, and it notifies through `.rwf/repo/contact`.
 
 When manual tests are needed, `kickstart` notifies the `tester` accounts with
-`contact` (see [Contact Adapter](#contact-adapter)) and sets up the timeout. The tester pulls the PRELIM branch with `rwf pull` and runs the manual
-tests with
-`rwf test integration --manual [--tester <claimant>] [--machine <info>]`,
-reports `rwf test succeeded` or `rwf test failed` for each, pushes the results
-with `rwf push` and submits `rwf done --remote`, which runs `kickstart` again.
-This is the only reason a further `rwf done --remote` is needed.
+`contact` (see [Contact Adapter](#contact-adapter)) and sets up the timeout. The
+tester pulls the PRELIM branch with `rwf pull` and runs the manual tests with
+`rwf test --manual [--tester <claimant>] [--machine <info>]`, reports `rwf test
+succeeded` or `rwf test failed` for each, pushes the results with `rwf push` and
+submits `rwf done --remote`, which runs `kickstart` again. This is the only
+reason a further `rwf done --remote` is needed.
 
 ## Umbrella Branches
 
@@ -1473,7 +1470,7 @@ about the entry:
 | Field | Meaning |
 | --- | --- |
 | `~stop-on-fail` | The submission asked for testing to stop at the first failure. |
-| `~auto-test=<duration>[,<deadline>]` | `<duration>`: an upper bound on how long the outstanding automatic tests take, in `[[h-]m-]s` format (like `MIT-timeout.txt`'s, with `-` instead of `:`). `<deadline>`: present while a run is working on the entry; the time at which the host cuts that run off. Without it, the entry is free for the next `kickstart` to take. |
+| `~auto-test=<duration>[,<deadline>]` | <p>`<duration>`: an upper bound on how long the outstanding automatic tests take, in `[[h-]m-]s` format (like `manual-test-timeout.txt`'s, with `-` instead of `:`).</p><p>`<deadline>`: present while a run is working on the entry; the time at which the host cuts that run off. Without it, the entry is free for the next `kickstart` to take.</p> |
 | `~conflicts[=<deadline>]` | Merging the ticket onto the parent conflicted; its owner has until `<deadline>` to resolve it. Without the deadline, in `timed-out/` only: that wait expired. |
 | `~manual-test[=<deadline>]` | The automatic tests passed; the entry waits for manual results until `<deadline>`. Without the deadline, in `timed-out/` only: that wait expired. |
 
@@ -1929,8 +1926,9 @@ would miss or handle without RWF's protection:
 ## Remote Commands
 
 Only `--remote` commands ever trigger execution. An ordinary push never does.
-The one exception is the manual-test timeout, which runs
-`rwf umbrella kickstart` directly rather than through `.rwf/ci/rwf`.
+The exceptions are [`kickstart`](#kickstart)'s deferred timeout action and its
+hand-off to a fresh run, which run `rwf umbrella kickstart` directly rather
+than through `.rwf/ci/rwf`.
 
 A remote command is the local command wrapped. On the CI VM, the wrapper:
 
@@ -1949,12 +1947,13 @@ A remote command is the local command wrapped. On the CI VM, the wrapper:
    merges the new tip into its commit using the merge drivers, and pushes
    again, repeating until the push succeeds. It never rebases: rebasing would
    rewrite commits that test evidence and version tags refer to. If that merge
-   reports a real conflict, it does not push: it records the conflict in
-   `.rwf/ci/cmd-results.txt` and contacts the author.
-4. Writes the command's standard output and standard error to
-   `.rwf/ci/cmd-results.txt`, and adds, commits and pushes it on the CMD
-   branch. `done --remote` is the only command that behaves differently (see
-[Remote done](#remote-done)).
+   reports a real conflict, it does not push: it records the conflict in the
+   command's standard error and contacts the author.
+4. Writes the command's standard output, standard error and exit code to
+   `.rwf/ci/stdout`, `.rwf/ci/stderr` and `.rwf/ci/exit-code`, and adds,
+   commits and pushes them on the CMD branch in one commit and one push.
+   `done --remote` is the only command that behaves differently (see
+   [Remote done](#remote-done)).
 
 Remote-capable commands can take `--remote [--poll [<interval> ...]]` which
 updates the `.rwf/ci/rwf` file, which triggers a CI action.  The `.rwf/ci/rwf`
@@ -1964,7 +1963,7 @@ result in `.rwf/ci/rwf` containing `<some-command> --remote n`, where `n` is the
 retry number starting at `0`. `--poll` is client-side and is not recorded.
 
 `--poll` checks immediately and then waits between status checks. Each
-interval uses the `[[h:]m:]s` format (see [Integration Tests](#integration-tests)).
+interval uses the `[[h:]m:]s` format (see [Manual Tests](#manual-tests)).
 Supplied intervals are successive delays: `--poll 5 15 1:00` waits 5 seconds,
 then 15, then repeats 1-minute delays until completion. With no intervals,
 `--poll` uses 15-second delays. Without `--poll`, submission returns without waiting.
@@ -1999,7 +1998,8 @@ the command from `.rwf/ci/rwf`, switches to the CMD branch's parent (the
 source branch) and executes the command there. The execution may mutate the
 source branch, for example by committing test results, which is why the CMD
 branch MUST be rooted at the tip of the source branch. The command's output
-and result are stored in `.rwf/ci/cmd-results.txt` in that CMD branch.
+and result are stored in `.rwf/ci/stdout`, `.rwf/ci/stderr` and
+`.rwf/ci/exit-code` in that CMD branch.
 
 The CMD commit's message is the source key alone. The CI job takes its
 concurrency group, `rwf-cmd-<source-key>`, from that message (on GitHub,
@@ -2007,18 +2007,37 @@ concurrency group, `rwf-cmd-<source-key>`, from that message (on GitHub,
 job's VM starts and can't be cut out of the branch name.
 
 `--remote` rejects a submission while an earlier CMD branch for the same
-source key has no `.rwf/ci/cmd-results.txt` yet, since that command may still
+source key has no `.rwf/ci/exit-code` yet, since that command may still
 move the source branch's tip. Re-pushing the same CMD branch to retry a run
 that was never queued is not a new submission.
 
 ## Testing
 
-Tests are declared in `.rwf/ci/tests-regression.json`,
-`.rwf/ci/tests-integration.json` or `.rwf/ci/tests-temporary.json`. The
-catalogues determine which tests exist and which regression, automatic
-integration or manual integration selection they belong to. RED/GREEN is a
-development use of a regression test, not a separate test category or
-catalogue.
+Tests are declared in two catalogues: permanent tests in `.rwf/ci/tests.json`
+and replay tests in `.rwf/ci/tests-replay.json`. A test's kind is in its name,
+so the catalogues don't record it:
+
+| Kind | Name | Catalogue |
+| --- | --- | --- |
+| Automatic | `issue.<ticket-id>--<description>` | `tests.json` |
+| Manual | `issue.<ticket-id>-manual--<description>` | `tests.json` |
+| Replay | `issue.<ticket-id>-replay--<description>` | `tests-replay.json` |
+
+Permanent tests show that a ticket does what it claims and protect it once
+merged: every permanent test in a branch's catalogue keeps running on later
+PRELIMs. A ticket that isn't an umbrella has exactly one permanent test,
+automatic or manual. Needing several is a reason to revisit the ticket's
+breakdown; combining independent tests inside one to disguise that need is not
+acceptable. An umbrella has one or more permanent tests, and they check only
+how its children work together, for example different combinations of them. A
+child's own behaviour belongs in that child's test, and behaviour that is
+neither a child's nor the children's working together means the breakdown is
+missing a child.
+
+Automatic tests are written against interfaces, not platforms, so one test
+runs everywhere. An operation a platform doesn't support is part of the
+interface's behaviour, which the test checks, so an automatic test never skips
+itself.
 
 Tests may run individually or in groups, locally or through supported remote
 commands. Applicable results already recorded for the same source, test inputs
@@ -2028,7 +2047,7 @@ server when deferred. An applicable failure prevents merge.
 
 By default all selected tests are run, regardless of failures. Add
 `--stop-on-fail` to stop at the first failure, e.g.
-`rwf test --stop-on-fail (regression|integration) [particular-test-ids...]`.
+`rwf test --stop-on-fail all`.
 `done` and `kickstart` forward it to testing.
 
 Every test gets an explicit result:
@@ -2037,8 +2056,8 @@ Every test gets an explicit result:
 | --- | --- |
 | `succeeded` | Ran and passed. |
 | `failed` | Ran and failed. |
-| `skip-as-succeeded` | Not run, and treated as passed. |
-| `skip-as-failed` | Not run, and treated as failed. Tests not run because of `--stop-on-fail` get this result. |
+| `skip-as-succeeded` | Not run, and treated as passed, as reported by a manual tester. |
+| `skip-as-failed` | Not run, and treated as failed, as reported by a manual tester. Tests not run because of `--stop-on-fail` also get this result. |
 | `incomplete` | Could not run, for example because of a parse, build or infrastructure failure. Recorded only by runs on the server, which write a result file for it like any other result; a local run reports it and records nothing. |
 
 Not having run is evidence, so a skipped test is recorded, never omitted. The
@@ -2071,97 +2090,113 @@ separate pending-results file. AIs are trusted for now. `.rwf/ci/testers.txt`
 describes accepted testers when that policy is applied; ticket ownership and
 test-result attribution remain distinct.
 
-### Temporary Tests
+### The `rwf test` Command
 
-Temporary tests support development or diagnosis and are registered in
-`.rwf/ci/tests-temporary.json`. Their files live in
-`.rwf/ci/tests-temporary/`. Run them with `rwf test temporary`.
-`done` runs the current ticket's temporary tests if they have not already
-passed, and leaves them in place afterwards. Permanent regression tests belong
-in their permanent location and catalogue from creation; they must not be
-placed in the temporary directory.
+```text
+rwf test [--automatic|--manual|--replay] [--stop-on-fail] [--count] [all | children | family | <test-id>...]
+```
 
-### Regression Tests
+What to run:
 
-Regression tests check required behavior and protect it against later changes.
-Register them in `.rwf/ci/tests-regression.json`.
+- No test IDs: the current issue's tests.
+- `children`: the tests of every descendant merged into the branch so far.
+  Descendants not yet merged are unknown to the branch.
+- `family`: `children` plus the current issue's tests.
+- `all`: every test in the branch's catalogues. Nothing else runs them all,
+  so a full run is never started by accident.
+- `<test-id>...`: those tests.
 
-Each ticket should define one focused RED/GREEN regression test. Needing
-multiple independent tests is a reason to revisit ticket decomposition;
-combining independent tests inside one test to disguise that need is not
-acceptable. Existing required regression and integration coverage still runs.
+`--automatic`, `--manual` and `--replay` restrict the run to one kind; a
+selected test of another kind isn't run, and is reported as skipped. `--count`
+prints how many tests would run instead of running them. Automatic and replay
+tests run before manual ones.
 
-The ticket's RED/GREEN test is its single `issue.<ticket-id>-<description>`
-entry in `.rwf/ci/tests-regression.json`. `rwf test RED` and `rwf test GREEN`
-take no test name; they error if the ticket has no such entry or more than one.
+Each test's status is written to standard error, one line per test:
 
-The optional RED/GREEN development sequence is:
+```text
+<test-id>: <status>
+```
 
-1. Write and register the regression test for the intended behavior.
+where `<status>` is `Success`, `Skipped as succeeded`, `Skipped as failed`,
+`Fail`, `Incomplete`, `Nonexistent` (no such test, or the current issue has
+none), or `Automatic skipped`, `Manual skipped` or `Replay skipped` (not of
+the kind asked for). The exit code is the highest that applies:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success: every test `succeeded` or `skip-as-succeeded`, or nothing of the kind asked for exists. |
+| 1–19 | RWF errors: 1 for a general error, 2 for bad arguments; the rest are reserved. |
+| 20 | Some test `skip-as-failed`. |
+| 21 | Some test `failed`. |
+| 22 | Some test `incomplete`. |
+
+The order of 20–22 is the outcome order under [Done](#done), so a run's exit
+code also gives its outcome. Partial passing runs can collectively satisfy
+coverage when their evidence remains applicable.
+
+### RED/GREEN
+
+`rwf test RED` and `rwf test GREEN` run the current issue's tests: RED
+expects them to fail, GREEN to pass. They take no test name, and report an RWF
+error if the issue has no tests. The optional development sequence is:
+
+1. Write and register the issue's tests for the intended behaviour.
 2. Run `rwf test RED` before the implementation. Confirm the expected failure,
    rather than a runner error.
 3. Implement the change.
-4. Run `rwf test GREEN`. Fix the implementation until the test passes.
+4. Run `rwf test GREEN`. Fix the implementation until the tests pass.
 
 Skipping RED/GREEN does not exempt any required test from final validation.
-The same tests participate in regression testing afterward.
-`rwf test regression [particular-test-ids...]` runs the selected regression
-tests, or the full regression selection when IDs are omitted. Partial passing
-runs can collectively satisfy coverage when their evidence remains applicable.
 
-### Integration Tests
+### Replay Tests
 
-`rwf test integration` runs integration tests only; it does not also run
-regression tests.
+A replay test stands in for a test that doesn't exist yet: for speculative
+verification, for pinning behaviour before a refactor or a migration, and
+similar uses. A ticket may have any number, in addition to its permanent test.
+They're registered in `.rwf/ci/tests-replay.json`, and their files live in
+`.rwf/ci/tests-replay/`; permanent tests' sources stay wherever the
+repository's test harness expects them, and never go in `tests-replay/`.
 
-If doing integration testing and there are manual tests, then it should look like this:
+`done` runs the current ticket's replay tests if they have not already passed.
+A replay test is deleted by the ticket that adds the test replacing it, in the
+same change, so it is never removed before its replacement exists. Git history
+keeps it.
+
+### Manual Tests
+
+Manual tests run like this:
 
 ```
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test integration [--manual|particular-test-ids...]
-
-# Runs integration tests.  Automated first, manual second.
+$ rwf test --manual [all | children | family | <test-id>...]
 # On running a manual test, will wait for completion.
-# A is the current number of manual tests already reported succeeded or failed.
+# A is the current number of manual tests already reported.
 # B is the total number of manual tests to be done.
 
-<user> <system> <repo-dir> RWF MIT A/B (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test [succeeded|failed]
+<user> <system> <repo-dir> RWF manual A/B (issue.<ticket-id>.<round>[-<addendum>]--<title>)
+$ rwf test (succeeded|failed|skip-as-succeeded|skip-as-failed)
 ```
 
-Manual integration tests are named `issue.<ticket-id>-manual--<description>`.
-A manual test declares a command that RWF runs, typically bringing up a GUI;
-RWF waits for it to finish and returns to the prompt, where the tester reports
-the outcome.
+Manual tests are named `issue.<ticket-id>-manual--<description>` (see
+[Testing](#testing)). A manual test declares a command that RWF runs,
+typically bringing up a GUI; RWF waits for it to finish and returns to the
+prompt, where the tester reports the outcome, or skips the test with one of
+the `skip-as-…` results.
 
 The tester and machine are recorded with each manual result:
 
 ```text
-rwf test integration --manual [--tester <claimant>] [--machine <info>]
+rwf test --manual [--tester <claimant>] [--machine <info>]
 ```
 
 `<claimant>` is defined under [Claimant](#claimant). It defaults to the
 claimant running the command.
 
-To only run the automated integration tests, do the following:
-
-```
-<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test integration --automatic
-```
-
-Counting the tests can be done by:
-
-```
-<user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
-$ rwf test integration [--manual|--automatic|particular-test-ids...] --count
-```
-
 Remote `done` completes all required automatic tests before notifying the
 `tester` accounts (see [Contact Adapter](#contact-adapter)), and only requests
 manual tests once they have all passed. The queue's
 active ticket waits for manual results for the duration configured in
-`.rwf/ci/MIT-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
+`.rwf/ci/manual-test-timeout.txt`, using `[[h:]m:]s`: `1:00:00` is one hour and
 `1:02:30` is 1 hour 2 minutes 30 seconds. Fields aren't limited to their usual
 range, so `3600`, `0:60:0`, `0:59:60` and `1:0:0` all mean one hour. On expiry, the entry moves to
 `timed-out/` so other submissions progress. It stays unmerged until its
@@ -2171,7 +2206,7 @@ The minimum timeout is one hour, so that testers aren't sent repeated requests
 and idle VMs aren't started in quick succession. A value below one hour is
 invalid. If the timeout file is absent, empty or invalid, RWF warns that the
 timeout is not specified or is invalid and uses the minimum of one hour. For
-local execution outside CI, `done` returns to the `[MIT A/B]` shell prompt so the
+local execution outside CI, `done` returns to the `manual A/B` shell prompt so the
 tester can perform and report the manual tests.
 
 ## Pausing a Ticket
