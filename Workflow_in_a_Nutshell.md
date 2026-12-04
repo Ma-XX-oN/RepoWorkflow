@@ -2047,7 +2047,7 @@ server when deferred. An applicable failure prevents merge.
 
 By default all selected tests are run, regardless of failures. Add
 `--stop-on-fail` to stop at the first failure, e.g.
-`rwf test --stop-on-fail all`.
+`rwf test all --stop-on-fail`.
 `done` and `kickstart` forward it to testing.
 
 Every test gets an explicit result:
@@ -2169,9 +2169,10 @@ Manual tests run like this:
 ```
 <user> <system> <repo-dir> RWF (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test --manual [all | children | family | <test-id>...]
-# On running a manual test, will wait for completion.
-# A is the current number of manual tests already reported.
-# B is the total number of manual tests to be done.
+
+  # On running a manual test, will wait for completion.
+  # A is the current number of manual tests already reported.
+  # B is the total number of manual tests to be done.
 
 <user> <system> <repo-dir> RWF manual A/B (issue.<ticket-id>.<round>[-<addendum>]--<title>)
 $ rwf test (succeeded|failed|skip-as-succeeded|skip-as-failed)
