@@ -541,6 +541,9 @@ conversation.
   silent decay means the map wasn't maintained correctly; to be investigated
   (candidates: seeded random tests covering different code per seed, code
   chosen by data or reflection, generated code).
+- **Replay contract:** [REPLAY.md](REPLAY.md) consolidates the interface
+  design. Earlier notes below preserve historical decisions and unresolved
+  questions; some terminology has since been superseded.
 - **Replay engine, simplified from #518** (2026-12-04; the user finds #518
   too complicated; its text is saved in `C:/tmp/issue518.md`). Decided:
   - Replay is dumb playback and can't handle non-deterministic behaviour.

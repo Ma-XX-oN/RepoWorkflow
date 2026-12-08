@@ -2150,6 +2150,9 @@ Skipping RED/GREEN does not exempt any required test from final validation.
 
 ### Replay Tests
 
+[Replay](REPLAY.md) specifies black-box API contract verification and playback.
+This section defines how RWF manages replay tests.
+
 A replay test stands in for a test that doesn't exist yet: for speculative
 verification, for pinning behaviour before a refactor or a migration, and
 similar uses. A ticket may have any number, in addition to its permanent test.

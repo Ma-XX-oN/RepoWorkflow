@@ -63,6 +63,8 @@ workflow triggers, inspect their own `on:` declarations. See
 - **Remote invocation design (planned):**
   [Consolidated .ci/rwf contract](REMOTE_INVOCATION_CONTRACT.md) ->
   [implemented .ci/run contract](CI_INVOCATION_CONTRACT.md).
+- **Executable API contracts:** [Replay](REPLAY.md) ->
+  [Replay test lifecycle](Workflow_in_a_Nutshell.md#replay-tests).
 - **CI and test execution:**
   [Execution environments](EXECUTION_ENVIRONMENTS.md) ->
   [test strategy](TEST_STRATEGY.md) ->
