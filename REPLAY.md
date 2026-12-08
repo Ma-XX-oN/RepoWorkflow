@@ -30,7 +30,7 @@ The names below were proposed on December 8, 2026, not yet finalized.
   Check operation, parameters, instance-specific order, and that expected
   interactions have been consumed. The consumer's own test also checks its
   higher-level behavior.
-- `test_reception()`: Call the real provider with the recorded interactions.
+- `test_implementation()`: Call the real provider with the recorded interactions.
   Check that it accepts the specified calls and returns the specified outputs
   or exceptions. This verifies the API contract, not internal state.
 
@@ -135,7 +135,7 @@ semantics are not specified.
   C++ needs further design.
 - Fixed playback cannot reproduce changing random call streams or exact
   non-deterministic values; type-only checks were specified.
-- Confirm the final `test_usage()` / `test_reception()` names, `record()`
+- Confirm the final `test_usage()` / `test_implementation()` names, `record()`
   persistence, and completeness handling before declaring a stable API.
 - Pact is related prior art. An optional extension has been discussed,
   but no Pact adapter is specified or required here.
