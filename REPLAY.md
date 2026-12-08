@@ -1,11 +1,11 @@
 # Replay — Executable API Contracts
 
-Status: working design; agreed behavior, proposals, and deferred decisions are
-distinguished below. This document does not assert an implemented engine.
+Status: API design specification. Open requirements are identified explicitly;
+this document does not claim the engine has been implemented.
 
 Scope: Replay's black-box API contract and execution semantics. [Workflow in a
 Nutshell](Workflow_in_a_Nutshell.md) owns RWF's test catalogue, ticket lifecycle,
-and merge rules. [CLAUDE.md](CLAUDE.md) retains earlier design discussions.
+and merge rules.
 
 ## Purpose
 
@@ -23,7 +23,7 @@ ordinary objects in the same process; HTTP is only another API representation.
 
 ## Consumer and provider perspectives
 
-The names below were proposed on December 8, 2026, not yet finalized.
+The two operations verify opposite sides of the same API contract.
 
 - `test_usage()`: Run the real consumer. Intercept its provider calls, check
   them against the recording, and supply the recorded outputs or exceptions.
@@ -39,11 +39,6 @@ execution, the consumer can use playback before the provider exists. When
 implemented, the provider verifies the same recording. RWF subsequently tests
 consumer and provider together using the real implementation; isolated
 verification of both sides does not replace integration.
-
-The current Nutshell describes provider `test()` and consumer `replay()`.
-An older Python sketch also uses `replay()` for provider-side invocation.
-The proposed names distinguish these operations, but that public API naming
-difference remains open.
 
 ## JSONL recording
 
@@ -81,7 +76,7 @@ recording scope remains open.
 
 ## Working Python interface
 
-The December 4 sketch has these elements, without freezing the API:
+The Replay interface also includes:
 
 - `Replay(function_map)`: map qualified function names to implementations.
 - `load(file_or_jsonl)`: load a recording; reject unknown functions.
@@ -90,26 +85,20 @@ The December 4 sketch has these elements, without freezing the API:
 - `receive(fn, obj_or_free, name, *args, **kwargs)`: wrapper interception.
 - `record()`: capture interactions; `save()` and persistence are unsettled.
 
-`send()` and `source()` were removed from the sketch. Earlier `replay()`
-naming is ambiguous across the two contract directions, as noted above.
-
 ## Errors, control flow, and completeness
 
-- `Replay.UnclaimedFunction`: function not claimed; a control-flow
-  interruption, neither pass nor fail.
-- Python's built-in `NotImplementedError`: a claimed function body is
-  unfinished; verification fails. No Replay-specific subclass is required.
+- Python's built-in `NotImplementedError`: a claimed function's body is
+  unfinished; verification fails.
 - `Replay.VerificationError`: actual behavior contradicts a recorded
   expectation; verification fails.
 
-Python's `NotImplemented` singleton is not an exception.
-
-An unclaimed function interrupts verification. The recording's unvisited
-interactions are **not verified**, so an interrupted whole recording must not
-be declared PASS. The earlier *verify-and-stop* wording that treated this
-stop as successful is superseded by the agreed neutral-control-flow rule.
-Ticket-scoped RED/GREEN requirements and result aggregation are separate
-RWF acceptance questions.
+The engine determines whether a function is claimed from `implemented=True`.
+An unclaimed function interrupts verification without introducing a public
+exception class. Its unvisited interactions remain **unverified**, and an
+interrupted recording must not be reported as fully passed. The engine can
+use private control flow to unwind nested calls without exposing that detail
+in the public API. Ticket-specific RED/GREEN requirements and result
+aggregation remain RWF responsibilities.
 
 For provider verification, top-level calls made by the test consume recording
 entries. Nested calls among claimed functions execute normally but do not
@@ -135,8 +124,10 @@ semantics are not specified.
   C++ needs further design.
 - Fixed playback cannot reproduce changing random call streams or exact
   non-deterministic values; type-only checks were specified.
-- Confirm the final `test_usage()` / `test_implementation()` names, `record()`
-  persistence, and completeness handling before declaring a stable API.
+- The JSONL `source` field requires definition before implementation:
+  its value and role in driving or identifying interactions are unspecified.
+- Define `record()` persistence and the result representation for interrupted
+  verification before declaring the interface implementable.
 - Pact is related prior art. An optional extension has been discussed,
   but no Pact adapter is specified or required here.
 
