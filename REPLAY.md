@@ -54,9 +54,10 @@ The working format is JSON Lines: one interaction per line.
 - `result`: expected return value; omission denotes `None`.
 - `exception`: expected exception, identified by name.
 - `ctor`: binds a newly constructed object to a variable.
-- `source`: executable consumer-side source code, as a string, that exercises
-  the API to produce the interaction expected by the recording. It is used
-  by `test_usage()`, not `test_implementation()`.
+- `source`: executable consumer-side code, as a string. It may contain
+  multiple statements and make multiple API calls; it is not associated
+  one-to-one with an interaction. It is used by `test_usage()`, not
+  `test_implementation()`.
 
 References use objects such as `{"var":"a"}`, rather than magic string
 prefixes. The first use binds the reference; later uses check object identity.
@@ -66,17 +67,18 @@ checks only the type, rather than an exact non-deterministic result.
 Example: an array contract exercised by a stack.
 
 ```jsonl
-{"obj":"Array","fn":"__init__","pargs":[10],"ctor":{"var":"a"},"source":"stack = Stack(10)"}
-{"obj":{"var":"a"},"fn":"set","pargs":[0,3],"source":"stack.push(3)"}
-{"obj":{"var":"a"},"fn":"get","pargs":[0],"result":3,"source":"assert stack.peek() == 3"}
+{"obj":"Array","fn":"__init__","pargs":[10],"ctor":{"var":"a"},"source":"s=Stack(10)\ns.push(3)\nassert s.peek()==3"}
+{"obj":{"var":"a"},"fn":"set","pargs":[0,3]}
+{"obj":{"var":"a"},"fn":"get","pargs":[0],"result":3}
 ```
 
-`source` is Python consumer code in this example; the test harness supplies
-`Stack` and a shared execution context for the three statements. During
-usage testing, Replay executes the source statements and checks the Array
-calls they generate against the specified interactions. During implementation
-testing, Replay calls the Array API directly, ignoring `source`. Neither
-operation requires knowledge of how the array stores its values.
+`source` is a Python code block in this example; the test harness supplies
+`Stack` and the execution context. One block causes three Array interactions.
+During `test_usage()`, Replay executes it once and checks each intercepted
+Array call against the recorded interactions, in order. The recording
+controls which calls are expected, not the number of statements in `source`.
+During `test_implementation()`, Replay calls the Array API directly and
+ignores `source`. Neither operation requires access to the array's internals.
 
 Loading JSONL must **not** execute its `source` entries. Executable source
 must be run only as an explicit test operation in an authorized, trusted
@@ -139,9 +141,10 @@ semantics are not specified.
   C++ needs further design.
 - Fixed playback cannot reproduce changing random call streams or exact
   non-deterministic values; type-only checks were specified.
-- The handling of a source statement that generates multiple API calls, and
-  how a source context is shared across separate instance recordings, remain
-  to be specified. Such cases must not silently drop expected interactions.
+- When source code calls more than one recorded object instance, each call
+  consumes the next expectation for its respective instance. A `source`
+  block is never restricted to a single interaction. Any expected
+  interactions left unconsumed at the end of usage testing are a failure.
 - Define `record()` persistence and the result representation for interrupted
   verification before declaring the interface implementable.
 - Pact is related prior art. An optional extension has been discussed,
